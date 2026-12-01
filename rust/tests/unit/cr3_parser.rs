@@ -1481,3 +1481,138 @@ fn test_craw_size_and_stsd_containment_boundaries() {
         assert_eq!(got, expected, "tag={tag:?} entry_len={entry_len}");
     }
 }
+
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn test_high_offset_mdat_and_32bit_output_bounds() {
+    use piex::stream::StreamInterface;
+
+    struct SparseCr3Stream {
+        chunks: Vec<(usize, Vec<u8>)>,
+        total_len: usize,
+    }
+
+    impl StreamInterface for SparseCr3Stream {
+        fn get_data(&self, offset: usize, data: &mut [u8]) -> Result<(), PiexError> {
+            let end = offset.checked_add(data.len()).ok_or(PiexError::OutOfBounds {
+                requested_offset: offset,
+                requested_size: data.len(),
+                total_len: self.total_len,
+            })?;
+            for (base, bytes) in &self.chunks {
+                if offset >= *base && end <= base.saturating_add(bytes.len()) {
+                    data.copy_from_slice(&bytes[offset - base..end - base]);
+                    return Ok(());
+                }
+            }
+            Err(PiexError::OutOfBounds {
+                requested_offset: offset,
+                requested_size: data.len(),
+                total_len: self.total_len,
+            })
+        }
+
+        fn len(&self) -> usize {
+            self.total_len
+        }
+    }
+
+    let push_ext_free = |buf: &mut Vec<u8>, target_offset: u64| {
+        let len64 = target_offset - u64::try_from(buf.len()).unwrap();
+        buf.extend_from_slice(&1u32.to_be_bytes());
+        buf.extend_from_slice(b"free");
+        buf.extend_from_slice(&len64.to_be_bytes());
+    };
+
+    let jpeg = create_valid_jpeg_payload();
+    let prvw_payload = create_prvw_payload(1920, 1080, &jpeg);
+
+    // 1. mdat past 4 GiB with zero-length stsz sample succeeds and falls back to PRVW.
+    {
+        let mut head = BoxBuilder::new();
+        head.add_box(b"ftyp", b"crx \0\0\0\x01crx \0\0\0\0");
+        head.add_box(b"PRVW", &prvw_payload);
+        let far_offset = 0x1_0000_1000u64;
+        push_ext_free(&mut head.buf, far_offset);
+
+        let mut craw_payload = vec![0u8; 92];
+        craw_payload[24..26].copy_from_slice(&3840u16.to_be_bytes());
+        craw_payload[26..28].copy_from_slice(&2160u16.to_be_bytes());
+        craw_payload[78..80].copy_from_slice(&3u16.to_be_bytes());
+        let mut craw_box = BoxBuilder::new();
+        craw_box.add_box(b"CRAW", &craw_payload);
+        let mut stsd_payload = vec![0u8; 8];
+        stsd_payload.extend_from_slice(&craw_box.buf);
+        let mut stbl_children = BoxBuilder::new();
+        stbl_children.add_box(b"stsd", &stsd_payload);
+        // stsz: version/flags=0, sample_size=0, count=1, entry0=0
+        let mut stsz_payload = vec![0u8; 16];
+        stsz_payload[8..12].copy_from_slice(&1u32.to_be_bytes());
+        stbl_children.add_box(b"stsz", &stsz_payload);
+        let mut co64_payload = vec![0u8; 12];
+        co64_payload[4..8].copy_from_slice(&1u32.to_be_bytes());
+        stbl_children.add_box(b"co64", &co64_payload);
+
+        let mut tail = BoxBuilder::new();
+        tail.add_box(b"stbl", &stbl_children.buf);
+        tail.add_box(b"mdat", &jpeg);
+
+        let stream = SparseCr3Stream {
+            chunks: vec![(0, head.buf), (usize::try_from(far_offset).unwrap(), tail.buf)],
+            total_len: usize::MAX,
+        };
+        let data = extract_cr3_preview_data(&stream)
+            .expect("zero-length mdat past 4 GiB must fall back to PRVW");
+        assert_eq!((data.preview.width, data.preview.height), (1920, 1080));
+    }
+
+    // 2. mdat past 4 GiB with non-zero stsz sample is rejected.
+    {
+        let moov = build_stbl_tree(3, u32::try_from(jpeg.len()).unwrap(), 0, b"CRAW");
+        let mut head = BoxBuilder::new();
+        head.add_box(b"ftyp", b"crx \0\0\0\x01crx \0\0\0\0");
+        head.buf.extend_from_slice(&moov);
+        head.add_box(b"PRVW", &prvw_payload);
+        let far_offset = 0x1_0000_0000u64;
+        push_ext_free(&mut head.buf, far_offset);
+
+        let mut tail = BoxBuilder::new();
+        tail.add_box(b"mdat", &jpeg);
+        let stream = SparseCr3Stream {
+            chunks: vec![(0, head.buf), (usize::try_from(far_offset).unwrap(), tail.buf)],
+            total_len: usize::MAX,
+        };
+        assert!(extract_cr3_preview_data(&stream).is_err());
+    }
+
+    // 3. mdat.header_offset <= u32::MAX with non-zero co64: exact u32::MAX succeeds,
+    // while u32 addition overflow is rejected.
+    let mdat_header_offset = 0xFFFF_FF00u64;
+    let mdat_box_offset = mdat_header_offset - 8;
+    for (chunk_offset, expect_ok) in [(0xFFu32, true), (0x100u32, false)] {
+        let moov = build_stbl_tree(3, u32::try_from(jpeg.len()).unwrap(), chunk_offset, b"CRAW");
+        let mut head = BoxBuilder::new();
+        head.add_box(b"ftyp", b"crx \0\0\0\x01crx \0\0\0\0");
+        head.buf.extend_from_slice(&moov);
+        head.add_box(b"PRVW", &prvw_payload);
+        push_ext_free(&mut head.buf, mdat_box_offset);
+
+        let mut mdat_payload = vec![0u8; usize::try_from(chunk_offset).unwrap()];
+        mdat_payload.extend_from_slice(&jpeg);
+        let mut tail = BoxBuilder::new();
+        tail.add_box(b"mdat", &mdat_payload);
+
+        let stream = SparseCr3Stream {
+            chunks: vec![(0, head.buf), (usize::try_from(mdat_box_offset).unwrap(), tail.buf)],
+            total_len: usize::MAX,
+        };
+        let res = extract_cr3_preview_data(&stream);
+        if expect_ok {
+            let data = res.expect("exact u32::MAX mdat + co64 sum must succeed");
+            assert_eq!(data.preview.width, 3840);
+            assert_eq!(data.preview.offset, u32::MAX);
+        } else {
+            assert!(res.is_err(), "overflowing mdat + co64 sum must be rejected");
+        }
+    }
+}

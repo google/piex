@@ -420,13 +420,15 @@ fn process_box<R: StreamInterface + ?Sized>(
 
     if box_header.box_type == BoxType::MDAT {
         if let Some(ref mut mdat_img) = ctx.mdat_image {
-            let hdr_off_32 = u32::try_from(box_header.header_offset).map_err(|_| {
-                PiexError::CorruptData("MDAT box header offset overflowed 32-bit".to_string())
-            })?;
-            mdat_img.offset = mdat_img
-                .offset
-                .checked_add(hdr_off_32)
-                .ok_or_else(|| PiexError::CorruptData("MDAT offset overflow".to_string()))?;
+            if mdat_img.length > 0 {
+                let hdr_off_32 = u32::try_from(box_header.header_offset).map_err(|_| {
+                    PiexError::CorruptData("MDAT box header offset overflowed 32-bit".to_string())
+                })?;
+                mdat_img.offset = mdat_img
+                    .offset
+                    .checked_add(hdr_off_32)
+                    .ok_or_else(|| PiexError::CorruptData("MDAT offset overflow".to_string()))?;
+            }
         }
     } else if box_header.box_type == BoxType::STBL {
         process_stbl_box(stream, box_header, ctx)?;
