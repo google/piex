@@ -763,3 +763,40 @@ fn test_type_check_window_ignores_bytes_past_requested_size() {
         assert_eq!(is_of_type(&file, RawImageType::Erf), expected == RawImageType::Erf, "{case}");
     }
 }
+
+#[test]
+fn test_recognition_window_tiers_and_per_window_matching() {
+    use piex::format_recognizer::{
+        next_recognition_window_size, recognize_raw_image_type_for_window, ALL_CHECKERS,
+    };
+
+    let mut tiers = Vec::new();
+    let mut after = 0;
+    loop {
+        let next = next_recognition_window_size(after);
+        if next == 0 {
+            break;
+        }
+        assert!(next > after, "tiers must be strictly ascending");
+        tiers.push(next);
+        after = next;
+    }
+    assert_eq!(tiers.last().copied(), Some(get_number_of_bytes_for_is_raw_lite()));
+
+    // Every checker's window size appears in `tiers`, and ALL_CHECKERS is non-decreasing.
+    for pair in ALL_CHECKERS.windows(2) {
+        assert!(pair[0].requested_size() <= pair[1].requested_size());
+    }
+    for checker in ALL_CHECKERS {
+        assert!(tiers.contains(&checker.requested_size()));
+    }
+
+    // Per-window matching only runs checkers for that exact window size.
+    let mrw = make_mrw_header();
+    assert_eq!(recognize_raw_image_type_for_window(&mrw, 4), RawImageType::Mrw);
+    assert_eq!(recognize_raw_image_type_for_window(&mrw, 1024), RawImageType::NonRaw);
+
+    let arw = make_arw_header(true);
+    assert_eq!(recognize_raw_image_type_for_window(&arw, 1024), RawImageType::NonRaw);
+    assert_eq!(recognize_raw_image_type_for_window(&arw, 10_000), RawImageType::Arw);
+}
