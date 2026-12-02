@@ -493,6 +493,9 @@ fn get_dng_info_internal<S: StreamInterface + ?Sized>(
 }
 
 /// Extracts full DNG width, height, and 2-element `cfa_pattern_dim` into out parameters.
+///
+/// FFI callers may pass uninitialized `width` and `height` references, so this function
+/// (and `get_dng_info_internal`) must never read from them before writing.
 pub fn get_dng_information_out<S: StreamInterface + ?Sized>(
     stream: &S,
     width: &mut u32,

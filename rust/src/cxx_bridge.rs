@@ -257,6 +257,8 @@ fn rust_get_preview_image_data(
     .unwrap_or(1)
 }
 
+/// `out_width` and `out_height` may point to uninitialized C++ caller storage
+/// and must remain write-before-read (no drop glue; sound under UCG#414).
 fn rust_get_dng_information(
     stream: Pin<&mut ffi::StreamInterface>,
     out_width: &mut u32,
@@ -270,6 +272,8 @@ fn rust_get_dng_information(
     .unwrap_or(false)
 }
 
+/// `out_orientation` may point to uninitialized C++ caller storage and must
+/// remain write-before-read (no drop glue; sound under UCG#414).
 fn rust_get_orientation(stream: Pin<&mut ffi::StreamInterface>, out_orientation: &mut u32) -> bool {
     catch_unwind(AssertUnwindSafe(|| {
         let adapter = CxxStreamAdapter::new(stream);
@@ -284,6 +288,8 @@ fn rust_get_orientation(stream: Pin<&mut ffi::StreamInterface>, out_orientation:
     .unwrap_or(false)
 }
 
+/// `out_orientation` may point to uninitialized C++ caller storage and must
+/// remain write-before-read (no drop glue; sound under UCG#414).
 fn rust_cr3_get_orientation(
     stream: Pin<&mut ffi::StreamInterface>,
     out_orientation: &mut u32,
