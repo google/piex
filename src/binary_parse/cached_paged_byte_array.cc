@@ -35,6 +35,10 @@ void CachedPagedByteArray::getPage(size_t page_index,
                                    const unsigned char** end,
                                    PagedByteArray::PagePtr* page) const {
   std::lock_guard<std::mutex> lock(mutex_);
+  if (cache_size_ == 0) {
+    paged_byte_array_->getPage(page_index, begin, end, page);
+    return;
+  }
   size_t cache_index;
   if (getFromCache(page_index, &cache_index)) {
     // Cache hit, retrieve the page from the cache.
