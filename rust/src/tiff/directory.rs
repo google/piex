@@ -334,6 +334,26 @@ impl TiffDirectory {
         vec.first().copied().ok_or(TiffError::InvalidCount { tag, expected: 1, actual: 0 })
     }
 
+    fn decode_u32s(&self, bytes: &[u8]) -> Vec<u32> {
+        let decode = match self.endian {
+            Endian::Little => u32::from_le_bytes,
+            Endian::Big => u32::from_be_bytes,
+        };
+        bytes.as_chunks::<4>().0.iter().copied().map(decode).collect()
+    }
+
+    /// Gets `u32` offsets for a `Long` or `Ifd` tag, if present and well-sized.
+    pub(crate) fn get_ifd_offsets(&self, tag: u32) -> Option<Vec<u32>> {
+        let entry = self.find_entry(tag)?;
+        if !matches!(entry.type_, TiffType::Long | TiffType::Ifd) {
+            return None;
+        }
+        let bytes = (entry.count as usize)
+            .checked_mul(4)
+            .and_then(|required| entry.value.get(..required))?;
+        Some(self.decode_u32s(bytes))
+    }
+
     /// Gets vector of u32 values for tag (supports `Short` and `Long`).
     pub fn get_u32_vec(&self, tag: u32) -> Result<Vec<u32>, TiffError> {
         let entry = self.find_entry(tag).ok_or(TiffError::TagNotFound { tag })?;
@@ -365,13 +385,7 @@ impl TiffDirectory {
                     Endian::Big => u16::from_be_bytes([b[0], b[1]]) as u32,
                 })
                 .collect()),
-            TiffType::Long => Ok(val_bytes[..required_bytes]
-                .chunks_exact(4)
-                .map(|b| match self.endian {
-                    Endian::Little => u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
-                    Endian::Big => u32::from_be_bytes([b[0], b[1], b[2], b[3]]),
-                })
-                .collect()),
+            TiffType::Long => Ok(self.decode_u32s(&val_bytes[..required_bytes])),
             _ => unreachable!(),
         }
     }

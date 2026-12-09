@@ -558,19 +558,17 @@ impl<'a, S: StreamInterface + ?Sized> TiffParser<'a, S> {
         desired_tags: &[u32],
         max_number_ifds: u16,
     ) -> Result<(), TiffError> {
-        if tiff_ifd.has(EXIF_TAG_SUB_IFDS) {
-            if let Ok(offsets) = tiff_ifd.get_u32_vec(EXIF_TAG_SUB_IFDS) {
-                for &sub_offset in offsets.iter().take(max_number_ifds as usize) {
-                    let mut next_offset = 0u32;
-                    let sub_dir_offset = self
-                        .tiff_offset
-                        .checked_add(sub_offset)
-                        .ok_or(TiffError::CorruptedEntry { offset: self.tiff_offset })?;
-                    let sub_ifd =
-                        self.parse_directory(sub_dir_offset, desired_tags, &mut next_offset)?;
-                    tiff_ifd.add_sub_directory(sub_ifd);
-                }
-            }
+        let Some(offsets) = tiff_ifd.get_ifd_offsets(EXIF_TAG_SUB_IFDS) else {
+            return Ok(());
+        };
+        for &sub_offset in offsets.iter().take(max_number_ifds as usize) {
+            let mut next_offset = 0u32;
+            let sub_dir_offset = self
+                .tiff_offset
+                .checked_add(sub_offset)
+                .ok_or(TiffError::CorruptedEntry { offset: self.tiff_offset })?;
+            let sub_ifd = self.parse_directory(sub_dir_offset, desired_tags, &mut next_offset)?;
+            tiff_ifd.add_sub_directory(sub_ifd);
         }
         Ok(())
     }

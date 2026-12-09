@@ -857,3 +857,68 @@ fn test_regression_crash_04_tiff_parser_truncated_ifd_bounds() {
     // Should return error for truncated IFD entries rather than panicking or out of bounds access
     assert!(res.is_err());
 }
+
+fn build_sub_ifd_tiff(
+    endian: Endian,
+    tag_type: TiffType,
+    widths: &[u32],
+    override_offset: Option<u32>,
+) -> Vec<u8> {
+    const AFTER_IFD0: u32 = 26;
+    const SUB_IFD_BYTES: u32 = 18;
+    let mut writer = TiffWriter::new(endian);
+    writer.write_header(8);
+    writer.buf.extend_from_slice(&writer.pack_u16(1));
+    let value = override_offset.unwrap_or(AFTER_IFD0);
+    let count = widths.len() as u32;
+    if tag_type == TiffType::Short {
+        assert_eq!(count, 1);
+        let bytes = writer.pack_u16(value as u16);
+        writer.write_entry_inline(EXIF_TAG_SUB_IFDS as u16, tag_type, count, &bytes);
+    } else {
+        writer.write_entry_offset(EXIF_TAG_SUB_IFDS as u16, tag_type, count, value);
+    }
+    writer.buf.extend_from_slice(&writer.pack_u32(0));
+    if override_offset.is_some() {
+        return writer.buf;
+    }
+    if count > 1 {
+        for i in 0..count {
+            let offset_bytes = writer.pack_u32(AFTER_IFD0 + count * 4 + i * SUB_IFD_BYTES);
+            writer.buf.extend_from_slice(&offset_bytes);
+        }
+    }
+    for &width in widths {
+        writer.buf.extend_from_slice(&writer.pack_u16(1));
+        writer.write_entry_offset(TIFF_TAG_IMAGE_WIDTH as u16, TiffType::Long, 1, width);
+        writer.buf.extend_from_slice(&writer.pack_u32(0));
+    }
+    writer.buf
+}
+
+#[test]
+fn test_parse_sub_ifds_accepts_only_long_and_ifd() {
+    for endian in [Endian::Little, Endian::Big] {
+        let parse = |ty, widths: &[u32], offset, max_ifds| -> Result<Vec<u32>, TiffError> {
+            let buf = build_sub_ifd_tiff(endian, ty, widths, offset);
+            let content = TiffParser::new(&ByteSliceStream::new(&buf))
+                .unwrap()
+                .parse(&[EXIF_TAG_SUB_IFDS, TIFF_TAG_IMAGE_WIDTH], max_ifds)?;
+            Ok(content.tiff_directories[0]
+                .sub_directories()
+                .iter()
+                .map(|dir| dir.get_u32(TIFF_TAG_IMAGE_WIDTH).unwrap())
+                .collect())
+        };
+        for ty in [TiffType::Long, TiffType::Ifd] {
+            let ctx = format!("{endian:?} {ty:?}");
+            assert_eq!(parse(ty, &[4000], None, 2), Ok(vec![4000]), "{ctx}");
+            assert_eq!(parse(ty, &[4000, 6000], None, 2), Ok(vec![4000, 6000]), "{ctx}");
+            assert_eq!(parse(ty, &[4000, 6000], None, 1), Ok(vec![4000]), "{ctx}");
+            assert!(parse(ty, &[4000], Some(9999), 2).is_err(), "{ctx}");
+        }
+        for bad_type in [TiffType::Short, TiffType::SLong] {
+            assert_eq!(parse(bad_type, &[4000], None, 2), Ok(vec![]), "{endian:?} {bad_type:?}");
+        }
+    }
+}
