@@ -44,10 +44,14 @@ const std::uint32_t kRafOffsetToPreviewOffset = 84;
 bool GetDngInformation(const tiff_directory::TiffDirectory& tiff_directory,
                        std::uint32_t* width, std::uint32_t* height,
                        std::vector<std::uint32_t>* cfa_pattern_dim) {
-  if (!GetFullDimension32(tiff_directory, width, height) || *width == 0 ||
-      *height == 0) {
+  std::uint32_t full_width = 0;
+  std::uint32_t full_height = 0;
+  if (!GetFullDimension32(tiff_directory, &full_width, &full_height) ||
+      full_width == 0 || full_height == 0) {
     return false;
   }
+  *width = full_width;
+  *height = full_height;
 
   if (!tiff_directory.Get(kTiffTagCfaPatternDim, cfa_pattern_dim) ||
       cfa_pattern_dim->size() != 2) {
