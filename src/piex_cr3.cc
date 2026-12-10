@@ -66,7 +66,8 @@ class Box {
         offset_(0),
         header_offset_(0),
         next_box_offset_(0) {}
-  Box(const BoxTag& tag, size_t offset, size_t header_length, size_t length)
+  Box(const BoxTag& tag, std::uint64_t offset, std::uint64_t header_length,
+      std::uint64_t length)
       : is_valid_(true),
         tag_(tag),
         offset_(offset),
@@ -77,19 +78,19 @@ class Box {
   const BoxTag& tag() const { return tag_; }
 
   // Returns offset from start of file.
-  size_t offset() const { return offset_; }
+  std::uint64_t offset() const { return offset_; }
   // Returns offset from start of file, including box's header.
-  size_t header_offset() const { return header_offset_; }
+  std::uint64_t header_offset() const { return header_offset_; }
   // Returns offset from start of file of the next box, accounting for size of
   // this box.
-  size_t next_box_offset() const { return next_box_offset_; }
+  std::uint64_t next_box_offset() const { return next_box_offset_; }
 
  private:
   bool is_valid_;
   BoxTag tag_;
-  size_t offset_;
-  size_t header_offset_;
-  size_t next_box_offset_;
+  std::uint64_t offset_;
+  std::uint64_t header_offset_;
+  std::uint64_t next_box_offset_;
 };
 
 struct ProcessData {
@@ -254,7 +255,7 @@ Box GetNextBox(StreamInterface* stream, size_t offset) {
   if (status != kOk) {
     return Box();
   }
-  size_t length;
+  std::uint64_t length;
   size_t header_offset = sizeof(length_32) + sizeof(tag);
   if (length_32 == 1) {
     // Magic number of 1 implies extended size.
@@ -272,7 +273,7 @@ Box GetNextBox(StreamInterface* stream, size_t offset) {
   // box would be read from within this box's header, misaligning the parser.
   // Also reject sizes for which the offset of the next box would overflow.
   if (length < header_offset ||
-      length > std::numeric_limits<size_t>::max() - offset) {
+      length > std::numeric_limits<std::uint64_t>::max() - offset) {
     return Box();
   }
   return Box(tag, offset, header_offset, length);
