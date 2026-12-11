@@ -1,14 +1,16 @@
 use piex::extractor::{
     extract_arw, extract_cr2, extract_cr3, extract_dng, extract_nef, extract_orf, extract_pef,
     extract_raf, extract_rw2, extract_srw, get_dng_information, get_olympus_preview_image,
-    get_orientation, get_preview_image_data_into, raf_get_dimension, raf_get_orientation,
+    get_orientation, get_preview_image_data, get_preview_image_data_into, raf_get_dimension,
+    raf_get_orientation,
 };
 use piex::stream::{ByteSliceStream, Endian, StreamInterface};
+use piex::tiff::tags::olympus::{OLYMPUS_TAG_ASPECT_FRAME, OLYMPUS_TAG_RAW_PROCESSING};
 use piex::tiff::tags::panasonic::*;
 use piex::tiff::tags::pentax::*;
 use piex::tiff::tags::tiff::*;
 use piex::tiff::TiffType;
-use piex::types::{ColorSpace, PiexError, PreviewImageData};
+use piex::types::{ColorSpace, PiexError, PreviewImageData, RawImageType};
 
 struct TestTiffBuilder {
     buf: Vec<u8>,
@@ -679,6 +681,117 @@ fn test_extract_orf_basic() {
 
     assert_eq!(preview_data.preview.offset, 200);
     assert_eq!(preview_data.preview.length, 500);
+}
+
+fn build_orf_with_aspect_frame(aspect_frame: [u32; 4]) -> Vec<u8> {
+    let mut builder = TestTiffBuilder::new(Endian::Little);
+    // Olympus ORF header with IFD0 at offset 8.
+    builder.buf.extend_from_slice(b"IIRO");
+    builder.buf.extend_from_slice(&builder.pack_u32(8));
+
+    // IFD0 at offset 8 (1 entry = 18 bytes -> ends at 26): EXIF IFD at 26.
+    builder.buf.extend_from_slice(&builder.pack_u16(1));
+    builder.write_entry_inline(EXIF_TAG_EXIF_IFD as u16, TiffType::Long, 1, &builder.pack_u32(26));
+    builder.buf.extend_from_slice(&builder.pack_u32(0));
+
+    // Exif IFD at offset 26 (1 entry = 18 bytes -> ends at 44): MakerNote at 44.
+    let makernote_offset = 44u32;
+    builder.buf.extend_from_slice(&builder.pack_u16(1));
+    builder.write_entry_offset(
+        EXIF_TAG_MAKERNOTES as u16,
+        TiffType::Undefined,
+        100,
+        makernote_offset,
+    );
+    builder.buf.extend_from_slice(&builder.pack_u32(0));
+
+    // 12-byte Olympus MakerNote header at offset 44..56.
+    builder.buf.extend_from_slice(b"OLYMP\0\x02\0\0\0\0\0");
+
+    // MakerNote IFD at offset 56 (1 entry = 18 bytes -> ends at 74): RawProcessing IFD at 74.
+    let raw_processing_relative_offset = 74u32 - makernote_offset;
+    builder.buf.extend_from_slice(&builder.pack_u16(1));
+    builder.write_entry_inline(
+        OLYMPUS_TAG_RAW_PROCESSING as u16,
+        TiffType::Ifd,
+        1,
+        &builder.pack_u32(raw_processing_relative_offset),
+    );
+    builder.buf.extend_from_slice(&builder.pack_u32(0));
+
+    // RawProcessing IFD at offset 74 (1 entry = 18 bytes -> ends at 92): AspectFrame at 92.
+    let aspect_frame_relative_offset = 92u32 - makernote_offset;
+    builder.buf.extend_from_slice(&builder.pack_u16(1));
+    builder.write_entry_offset(
+        OLYMPUS_TAG_ASPECT_FRAME as u16,
+        TiffType::Long,
+        4,
+        aspect_frame_relative_offset,
+    );
+    builder.buf.extend_from_slice(&builder.pack_u32(0));
+
+    // AspectFrame payload at offset 92..108.
+    for coordinate in aspect_frame {
+        builder.buf.extend_from_slice(&builder.pack_u32(coordinate));
+    }
+
+    // Pad to 3000 bytes so OrfChecker recognizes the stream end-to-end.
+    builder.buf.resize(3000, 0);
+    builder.buf
+}
+
+#[test]
+fn test_get_olympus_preview_image_aspect_frame() {
+    let landscape = build_orf_with_aspect_frame([0, 0, 3999, 2999]);
+    let mut preview_data = PreviewImageData::default();
+    get_olympus_preview_image(&ByteSliceStream::new(&landscape), &mut preview_data)
+        .expect("get_olympus_preview_image failed");
+    assert_eq!(preview_data.full_width, 4000);
+    assert_eq!(preview_data.full_height, 3000);
+
+    // Portrait aspect frame swaps dimensions so full_width >= full_height.
+    let portrait = build_orf_with_aspect_frame([10, 20, 1009, 2019]);
+    let mut preview_data = PreviewImageData::default();
+    get_olympus_preview_image(&ByteSliceStream::new(&portrait), &mut preview_data)
+        .expect("get_olympus_preview_image failed");
+    assert_eq!(preview_data.full_width, 2000);
+    assert_eq!(preview_data.full_height, 1000);
+
+    // Maximum non-wrapping span (u32::MAX - 1 + 1 == u32::MAX) must not wrap.
+    let max_non_wrapping = build_orf_with_aspect_frame([1, 0, u32::MAX, 100]);
+    let mut preview_data = PreviewImageData::default();
+    get_olympus_preview_image(&ByteSliceStream::new(&max_non_wrapping), &mut preview_data)
+        .expect("get_olympus_preview_image failed");
+    assert_eq!(preview_data.full_width, u32::MAX);
+    assert_eq!(preview_data.full_height, 101);
+}
+
+#[test]
+fn test_get_olympus_preview_image_aspect_frame_overflow_wraps() {
+    // u32::MAX - 0 + 1 must wrap (matching C++) rather than panic on overflow.
+    let width_overflow = build_orf_with_aspect_frame([0, 0, u32::MAX, 100]);
+    let (preview_data, raw_type) = get_preview_image_data(&ByteSliceStream::new(&width_overflow))
+        .expect("get_preview_image_data failed");
+    assert_eq!(raw_type, RawImageType::Orf);
+    assert_eq!(preview_data.full_width, 101);
+    assert_eq!(preview_data.full_height, 0);
+
+    // Pre-seed non-zero sentinels so asserting 0 verifies wrapped writes overwrite prior values.
+    let height_overflow = build_orf_with_aspect_frame([0, 0, 100, u32::MAX]);
+    let mut preview_data =
+        PreviewImageData { full_width: 123, full_height: 456, ..PreviewImageData::default() };
+    get_olympus_preview_image(&ByteSliceStream::new(&height_overflow), &mut preview_data)
+        .expect("get_olympus_preview_image failed");
+    assert_eq!(preview_data.full_width, 101);
+    assert_eq!(preview_data.full_height, 0);
+
+    let both_overflow = build_orf_with_aspect_frame([0, 0, u32::MAX, u32::MAX]);
+    let mut preview_data =
+        PreviewImageData { full_width: 123, full_height: 456, ..PreviewImageData::default() };
+    get_olympus_preview_image(&ByteSliceStream::new(&both_overflow), &mut preview_data)
+        .expect("get_olympus_preview_image failed");
+    assert_eq!(preview_data.full_width, 0);
+    assert_eq!(preview_data.full_height, 0);
 }
 
 #[test]

@@ -732,8 +732,12 @@ pub fn get_olympus_preview_image<S: StreamInterface + ?Sized>(
                                 && aspect_frame[2] > aspect_frame[0]
                                 && aspect_frame[3] > aspect_frame[1]
                             {
-                                preview_data.full_width = aspect_frame[2] - aspect_frame[0] + 1;
-                                preview_data.full_height = aspect_frame[3] - aspect_frame[1] + 1;
+                                // Wrapping addition avoids overflow panics when a pair spans
+                                // 0..=u32::MAX and matches C++ uint32_t wrap semantics.
+                                preview_data.full_width =
+                                    (aspect_frame[2] - aspect_frame[0]).wrapping_add(1);
+                                preview_data.full_height =
+                                    (aspect_frame[3] - aspect_frame[1]).wrapping_add(1);
                                 if preview_data.full_width < preview_data.full_height {
                                     std::mem::swap(
                                         &mut preview_data.full_width,
