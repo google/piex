@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <utility>
 #include <vector>
@@ -291,11 +292,16 @@ bool GetOlympusPreviewImage(StreamInterface* stream,
     if (raw_processing_ifd.Get(kOlymTagAspectFrame, &aspect_frame) &&
         aspect_frame.size() == 4 && aspect_frame[2] > aspect_frame[0] &&
         aspect_frame[3] > aspect_frame[1]) {
-      preview_image_data->full_width = aspect_frame[2] - aspect_frame[0] + 1;
-      preview_image_data->full_height = aspect_frame[3] - aspect_frame[1] + 1;
-      if (preview_image_data->full_width < preview_image_data->full_height) {
-        std::swap(preview_image_data->full_width,
-                  preview_image_data->full_height);
+      const std::uint32_t width_span = aspect_frame[2] - aspect_frame[0];
+      const std::uint32_t height_span = aspect_frame[3] - aspect_frame[1];
+      if (width_span < std::numeric_limits<std::uint32_t>::max() &&
+          height_span < std::numeric_limits<std::uint32_t>::max()) {
+        preview_image_data->full_width = width_span + 1;
+        preview_image_data->full_height = height_span + 1;
+        if (preview_image_data->full_width < preview_image_data->full_height) {
+          std::swap(preview_image_data->full_width,
+                    preview_image_data->full_height);
+        }
       }
     }
   }
