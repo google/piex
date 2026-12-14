@@ -732,13 +732,18 @@ pub fn get_olympus_preview_image<S: StreamInterface + ?Sized>(
                                 && aspect_frame[2] > aspect_frame[0]
                                 && aspect_frame[3] > aspect_frame[1]
                             {
-                                preview_data.full_width = aspect_frame[2] - aspect_frame[0] + 1;
-                                preview_data.full_height = aspect_frame[3] - aspect_frame[1] + 1;
-                                if preview_data.full_width < preview_data.full_height {
-                                    std::mem::swap(
-                                        &mut preview_data.full_width,
-                                        &mut preview_data.full_height,
-                                    );
+                                if let (Some(full_width), Some(full_height)) = (
+                                    (aspect_frame[2] - aspect_frame[0]).checked_add(1),
+                                    (aspect_frame[3] - aspect_frame[1]).checked_add(1),
+                                ) {
+                                    preview_data.full_width = full_width;
+                                    preview_data.full_height = full_height;
+                                    if preview_data.full_width < preview_data.full_height {
+                                        std::mem::swap(
+                                            &mut preview_data.full_width,
+                                            &mut preview_data.full_height,
+                                        );
+                                    }
                                 }
                             }
                         }

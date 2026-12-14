@@ -4,6 +4,7 @@ use piex::extractor::{
     get_orientation, get_preview_image_data_into, raf_get_dimension, raf_get_orientation,
 };
 use piex::stream::{ByteSliceStream, Endian, StreamInterface};
+use piex::tiff::tags::olympus::{OLYMPUS_TAG_ASPECT_FRAME, OLYMPUS_TAG_RAW_PROCESSING};
 use piex::tiff::tags::panasonic::*;
 use piex::tiff::tags::pentax::*;
 use piex::tiff::tags::tiff::*;
@@ -679,6 +680,51 @@ fn test_extract_orf_basic() {
 
     assert_eq!(preview_data.preview.offset, 200);
     assert_eq!(preview_data.preview.length, 500);
+}
+
+fn build_orf_with_aspect_frame(aspect_frame: [u32; 4]) -> Vec<u8> {
+    let mut builder = TestTiffBuilder::new(Endian::Little);
+    let write_ifd = |builder: &mut TestTiffBuilder, tag, type_, count, value: u32| {
+        builder.buf.extend_from_slice(&builder.pack_u16(1));
+        builder.write_entry_offset(tag as u16, type_, count, value);
+        builder.buf.extend_from_slice(&builder.pack_u32(0));
+    };
+
+    builder.write_header(8);
+    write_ifd(&mut builder, EXIF_TAG_EXIF_IFD, TiffType::Long, 1, 26);
+    write_ifd(&mut builder, EXIF_TAG_MAKERNOTES, TiffType::Undefined, 64, 44);
+    builder.buf.extend_from_slice(b"OLYMP\0\x02\0\0\0\0\0");
+    // Offsets inside the MakerNote are relative to its start (44).
+    write_ifd(&mut builder, OLYMPUS_TAG_RAW_PROCESSING, TiffType::Ifd, 1, 30);
+    write_ifd(&mut builder, OLYMPUS_TAG_ASPECT_FRAME, TiffType::Long, 4, 48);
+    for coordinate in aspect_frame {
+        builder.buf.extend_from_slice(&builder.pack_u32(coordinate));
+    }
+    builder.buf
+}
+
+#[test]
+fn test_get_olympus_preview_image_aspect_frame_overflow_ignored() {
+    for (aspect_frame, expected_width, expected_height) in [
+        ([0, 0, u32::MAX, 100], 123, 456),
+        ([0, 0, 100, u32::MAX], 123, 456),
+        ([0, 0, u32::MAX, u32::MAX], 123, 456),
+        ([1, 0, u32::MAX, 100], u32::MAX, 101),
+        ([0, 1, 100, u32::MAX], u32::MAX, 101),
+    ] {
+        let orf_bytes = build_orf_with_aspect_frame(aspect_frame);
+        let mut preview_data =
+            PreviewImageData { full_width: 123, full_height: 456, ..PreviewImageData::default() };
+        get_olympus_preview_image(&ByteSliceStream::new(&orf_bytes), &mut preview_data)
+            .unwrap_or_else(|err| {
+                panic!("get_olympus_preview_image failed for {aspect_frame:?}: {err}")
+            });
+        assert_eq!(
+            (preview_data.full_width, preview_data.full_height),
+            (expected_width, expected_height),
+            "aspect_frame={aspect_frame:?}",
+        );
+    }
 }
 
 #[test]
