@@ -461,7 +461,7 @@ bool GetJpegDimensions(const std::uint32_t jpeg_offset, StreamInterface* stream,
                Get16u(stream, offset + 5, endian, width);
       default: {
         std::uint16_t length;
-        if (!Get16u(stream, offset, endian, &length)) {
+        if (!Get16u(stream, offset, endian, &length) || length < 2) {
           return false;
         }
         offset += length;
