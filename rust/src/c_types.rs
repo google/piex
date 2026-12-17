@@ -251,13 +251,19 @@ impl From<piex_image_t> for Image {
 
 /// C-compatible unsigned rational number structure.
 #[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(non_camel_case_types)]
 pub struct piex_rational_t {
     /// Numerator value.
     pub numerator: u32,
     /// Denominator value.
     pub denominator: u32,
+}
+
+impl Default for piex_rational_t {
+    fn default() -> Self {
+        Self { numerator: 0, denominator: 1 }
+    }
 }
 
 impl From<Rational> for piex_rational_t {

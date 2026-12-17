@@ -2,6 +2,13 @@
 //!
 //! Provides `extern "C"` exported functions with panic isolation boundaries,
 //! converting between C types/handles and pure Rust domain types.
+//!
+//! # Out-parameter safety (UCG#414)
+//!
+//! `Option<&mut T>` out-parameters in this module may point to uninitialized C
+//! caller memory. All out-parameter types `T` must remain `Copy` (no drop glue)
+//! and wrappers must never read from them before writing, which is sound under
+//! shallow reference validity (UCG#414).
 
 use core::ffi::c_char;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -100,6 +107,8 @@ pub unsafe extern "C" fn piex_get_preview_image_data(
 
 /// Retrieves DNG image dimensions and CFA pattern dimensions from the stream.
 ///
+/// Out-parameters are only written when this function returns `true`.
+///
 /// # Safety
 ///
 /// The caller must ensure that:
@@ -117,21 +126,19 @@ pub unsafe extern "C" fn piex_get_dng_information(
             return false;
         };
         let adapter = CStreamAdapter::new(stream, usize::MAX);
-        let mut width = 0u32;
-        let mut height = 0u32;
-        let mut cfa = [0u32; 2];
-        let status =
-            extractor::get_dng_information_out(&adapter, &mut width, &mut height, &mut cfa);
+        let Some(info) = extractor::get_dng_information(&adapter) else {
+            return false;
+        };
         if let Some(w) = out_width {
-            *w = width;
+            *w = info.width;
         }
         if let Some(h) = out_height {
-            *h = height;
+            *h = info.height;
         }
         if let Some(cfa_out) = out_cfa_dim {
-            *cfa_out = cfa;
+            *cfa_out = info.cfa_pattern_dim;
         }
-        status
+        true
     }))
     .unwrap_or(false)
 }

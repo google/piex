@@ -19,6 +19,19 @@ fn test_piex_rational_t_layout() {
 }
 
 #[test]
+fn test_c_types_defaults_match_rust_defaults() {
+    let rational = piex_rational_t::default();
+    assert_eq!(rational.numerator, 0);
+    assert_eq!(rational.denominator, 1);
+
+    assert_eq!(piex_gps_t::default(), piex_gps_t::from(&GpsData::default()));
+    assert_eq!(
+        piex_preview_image_data_t::default(),
+        piex_preview_image_data_t::from(&PreviewImageData::default())
+    );
+}
+
+#[test]
 fn test_piex_image_t_layout() {
     assert_eq!(size_of::<piex_image_t>(), 16);
     assert_eq!(offset_of!(piex_image_t, width), 0);
