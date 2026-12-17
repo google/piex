@@ -258,7 +258,8 @@ bool OffsetsAreConsecutive(
   }
 
   for (size_t i = 0; i < strip_offsets.size() - 1; ++i) {
-    if (strip_offsets[i] + strip_byte_counts[i] != strip_offsets[i + 1]) {
+    if (static_cast<std::uint64_t>(strip_offsets[i]) + strip_byte_counts[i] !=
+        strip_offsets[i + 1]) {
       return false;
     }
   }
@@ -420,8 +421,12 @@ bool GetImageData(const TiffDirectory& tiff_directory, StreamInterface* stream,
       default:
         return false;
     }
-    length = static_cast<std::uint32_t>(std::accumulate(
-        strip_byte_counts.begin(), strip_byte_counts.end(), 0U));
+    const std::uint64_t total_length = std::accumulate(
+        strip_byte_counts.begin(), strip_byte_counts.end(), std::uint64_t{0});
+    if (total_length > std::numeric_limits<std::uint32_t>::max()) {
+      return false;
+    }
+    length = static_cast<std::uint32_t>(total_length);
     offset = strip_offsets[0];
   } else if (tiff_directory.Has(kPanaTagJpegImage)) {
     if (!tiff_directory.GetOffsetAndLength(
