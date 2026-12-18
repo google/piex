@@ -63,7 +63,6 @@ fn read_u32_be<R: StreamInterface + ?Sized>(stream: &R, offset: u64) -> Result<u
     Ok(u32::from_be_bytes(buf))
 }
 
-#[allow(dead_code)]
 fn read_u64_be<R: StreamInterface + ?Sized>(stream: &R, offset: u64) -> Result<u64, PiexError> {
     let offset_usize = usize::try_from(offset).map_err(|_| PiexError::OutOfBounds {
         requested_offset: usize::MAX,
@@ -185,11 +184,16 @@ fn process_stsz_box<R: StreamInterface + ?Sized>(
     read_u32_be(stream, entry0_offset)
 }
 
-/// Reads 64-bit chunk offset from a 64-bit Chunk Offset (`co64`) box.
+/// Reads the 64-bit absolute chunk offset from a 64-bit Chunk Offset (`co64`) box.
 fn process_co64_box<R: StreamInterface + ?Sized>(
     stream: &R,
     co64_box: &BoxHeader,
-) -> Result<u32, PiexError> {
+) -> Result<u64, PiexError> {
+    const CO64_MIN_PAYLOAD_SIZE: u64 = 16; // 4 version/flags + 4 entry_count + 8 chunk_offset
+    if co64_box.payload_length() < CO64_MIN_PAYLOAD_SIZE {
+        return Err(PiexError::CorruptData("co64 box too small".to_string()));
+    }
+
     let count_offset = co64_box
         .header_offset
         .checked_add(4)
@@ -203,7 +207,7 @@ fn process_co64_box<R: StreamInterface + ?Sized>(
         .header_offset
         .checked_add(8)
         .ok_or_else(|| PiexError::CorruptData("co64 box offset offset overflow".to_string()))?;
-    read_u32_be(stream, offset_offset)
+    read_u64_be(stream, offset_offset)
 }
 
 /// Navigates `stsd` -> `CRAW` -> `stsz` -> `co64` inside a Sample Table (`stbl`) box
@@ -263,9 +267,16 @@ fn process_stbl_box<R: StreamInterface + ?Sized>(
             None => return Err(PiexError::CorruptData("co64 box not found in stbl".to_string())),
         };
     let chunk_offset = process_co64_box(stream, &co64_box)?;
+    let image_offset = if sample_size > 0 {
+        u32::try_from(chunk_offset).map_err(|_| {
+            PiexError::CorruptData("co64 chunk offset overflowed 32-bit integer".to_string())
+        })?
+    } else {
+        0
+    };
 
     ctx.mdat_image =
-        Some(Image { format, width, height, offset: chunk_offset, length: sample_size });
+        Some(Image { format, width, height, offset: image_offset, length: sample_size });
 
     Ok(())
 }
@@ -418,19 +429,7 @@ fn process_box<R: StreamInterface + ?Sized>(
         return Ok(box_header.header_offset);
     }
 
-    if box_header.box_type == BoxType::MDAT {
-        if let Some(ref mut mdat_img) = ctx.mdat_image {
-            if mdat_img.length > 0 {
-                let hdr_off_32 = u32::try_from(box_header.header_offset).map_err(|_| {
-                    PiexError::CorruptData("MDAT box header offset overflowed 32-bit".to_string())
-                })?;
-                mdat_img.offset = mdat_img
-                    .offset
-                    .checked_add(hdr_off_32)
-                    .ok_or_else(|| PiexError::CorruptData("MDAT offset overflow".to_string()))?;
-            }
-        }
-    } else if box_header.box_type == BoxType::STBL {
+    if box_header.box_type == BoxType::STBL {
         process_stbl_box(stream, box_header, ctx)?;
     } else if box_header.box_type == BoxType::PRVW {
         let img = process_jpeg_box(stream, box_header, &PRVW_JPEG_OFFSETS)?;

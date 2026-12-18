@@ -271,12 +271,11 @@ fn build_stbl_payload(content_type: u16, sample_size_direct: u32, chunk_offset: 
     stsz_box.add_box(b"stsz", &stsz_payload);
 
     // 3. CO64 box
-    // Header offset + 4 (count = 1), Header offset + 8 (chunk_offset)
-    let mut co64_payload = vec![0u8; 12]; // 4 bytes version/flags, 4 bytes count, 4 bytes
-                                          // chunk_offset
+    // Payload: 4 bytes version/flags, 4 bytes count (1), 8 bytes absolute chunk_offset
+    let mut co64_payload = vec![0u8; 16];
     co64_payload[4..8].copy_from_slice(&1u32.to_be_bytes()); // count = 1 at header_offset + 4
-    co64_payload[8..12].copy_from_slice(&(chunk_offset as u32).to_be_bytes()); // chunk_offset at
-                                                                               // header_offset + 8
+    co64_payload[8..16].copy_from_slice(&chunk_offset.to_be_bytes()); // chunk_offset at
+                                                                      // header_offset + 8
 
     let mut co64_box = BoxBuilder::new();
     co64_box.add_box(b"co64", &co64_payload);
@@ -292,30 +291,34 @@ fn build_stbl_payload(content_type: u16, sample_size_direct: u32, chunk_offset: 
 
 #[test]
 fn test_stbl_subtree_mdat_image_calculation() {
-    let stbl_payload = build_stbl_payload(3 /* JPEG */, 20480, 16);
+    let build_moov = |abs_offset: u64| -> Vec<u8> {
+        let stbl_payload = build_stbl_payload(3 /* JPEG */, 20480, abs_offset);
 
-    let mut stbl_builder = BoxBuilder::new();
-    stbl_builder.add_box(b"stbl", &stbl_payload);
+        let mut stbl_builder = BoxBuilder::new();
+        stbl_builder.add_box(b"stbl", &stbl_payload);
 
-    // Put STBL inside container boxes: MOOV -> TRAK -> MDIA -> MINF -> STBL
-    let mut minf = BoxBuilder::new();
-    minf.add_box(b"minf", &stbl_builder.buf);
+        // Put STBL inside container boxes: MOOV -> TRAK -> MDIA -> MINF -> STBL
+        let mut minf = BoxBuilder::new();
+        minf.add_box(b"minf", &stbl_builder.buf);
 
-    let mut mdia = BoxBuilder::new();
-    mdia.add_box(b"mdia", &minf.buf);
+        let mut mdia = BoxBuilder::new();
+        mdia.add_box(b"mdia", &minf.buf);
 
-    let mut trak = BoxBuilder::new();
-    trak.add_box(b"trak", &mdia.buf);
+        let mut trak = BoxBuilder::new();
+        trak.add_box(b"trak", &mdia.buf);
 
-    let mut moov = BoxBuilder::new();
-    moov.add_box(b"moov", &trak.buf);
+        let mut moov = BoxBuilder::new();
+        moov.add_box(b"moov", &trak.buf);
+        moov.buf
+    };
+
+    let mdat_offset = build_moov(0).len();
+    let expected_offset = u64::try_from(mdat_offset + 8 + 16).unwrap();
 
     let mut outer_builder = BoxBuilder::new();
-    outer_builder.buf.extend_from_slice(&moov.buf);
+    outer_builder.buf.extend_from_slice(&build_moov(expected_offset));
 
-    // After MOOV, place MDAT box
-    let mdat_offset = outer_builder.buf.len();
-    // Payload of MDAT contains JPEG payload starting at chunk_offset = 16
+    // After MOOV, place MDAT box with JPEG payload starting 16 bytes into MDAT payload.
     let mut mdat_payload = vec![0u8; 16]; // 16 bytes offset prefix inside MDAT
     mdat_payload.extend_from_slice(&[0xFF, 0xD8, 0xFF, 0xE0]); // JPEG SOI
     mdat_payload.resize(16 + 20480, 0u8);
@@ -330,9 +333,8 @@ fn test_stbl_subtree_mdat_image_calculation() {
     assert_eq!(preview_data.preview.height, 2160);
     assert_eq!(preview_data.preview.length, 20480);
 
-    // mdat_image offset = mdat header offset (mdat_offset + 8) + chunk_offset (16)
-    let expected_offset = u32::try_from(mdat_offset + 8 + 16).unwrap();
-    assert_eq!(preview_data.preview.offset, expected_offset);
+    // co64 stores the absolute offset (mdat_offset + 8 + 16).
+    assert_eq!(preview_data.preview.offset, u32::try_from(expected_offset).unwrap());
     assert_eq!(preview_data.preview.format, ImageFormat::JpegCompressed);
 }
 
@@ -342,21 +344,24 @@ fn test_stbl_subtree_mdat_image_calculation() {
 
 #[test]
 fn test_preview_selection_invalid_jpeg_magic_bytes_falls_back_to_prvw() {
-    // 1. STBL specifying JPEG content_type = 3
-    let stbl_payload = build_stbl_payload(3 /* JPEG */, 15000, 0);
-
-    let mut stbl_builder = BoxBuilder::new();
-    stbl_builder.add_box(b"stbl", &stbl_payload);
-
-    let mut moov = BoxBuilder::new();
-    moov.add_box(b"moov", &stbl_builder.buf);
-
-    let mut outer_builder = BoxBuilder::new();
-    outer_builder.buf.extend_from_slice(&moov.buf);
-
-    // 2. PRVW box containing valid JPEG
     let jpeg_bytes = [0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
     let prvw_payload = create_prvw_payload(1920, 1080, &jpeg_bytes);
+
+    let build_moov = |abs_offset: u64| -> Vec<u8> {
+        let stbl_payload = build_stbl_payload(3 /* JPEG */, 15000, abs_offset);
+        let mut stbl_builder = BoxBuilder::new();
+        stbl_builder.add_box(b"stbl", &stbl_payload);
+        let mut moov = BoxBuilder::new();
+        moov.add_box(b"moov", &stbl_builder.buf);
+        moov.buf
+    };
+
+    let mdat_header_offset = build_moov(0).len() + (8 + prvw_payload.len()) + 8;
+
+    let mut outer_builder = BoxBuilder::new();
+    outer_builder.buf.extend_from_slice(&build_moov(u64::try_from(mdat_header_offset).unwrap()));
+
+    // 2. PRVW box containing valid JPEG
     outer_builder.add_box(b"PRVW", &prvw_payload);
 
     // 3. MDAT box containing corrupted non-JPEG magic bytes
@@ -377,21 +382,24 @@ fn test_preview_selection_invalid_jpeg_magic_bytes_falls_back_to_prvw() {
 /// ImageFormat::HevcCompressed.
 #[test]
 fn test_preview_selection_hevc_mdat_selected_as_preview() {
-    // 1. STBL specifying HEVC (content_type = 4)
-    let stbl_payload = build_stbl_payload(4 /* HEVC */, 15000, 0);
-
-    let mut stbl_builder = BoxBuilder::new();
-    stbl_builder.add_box(b"stbl", &stbl_payload);
-
-    let mut moov = BoxBuilder::new();
-    moov.add_box(b"moov", &stbl_builder.buf);
-
-    let mut outer_builder = BoxBuilder::new();
-    outer_builder.buf.extend_from_slice(&moov.buf);
-
-    // 2. PRVW box containing valid JPEG
     let jpeg_bytes = [0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
     let prvw_payload = create_prvw_payload(1920, 1080, &jpeg_bytes);
+
+    let build_moov = |abs_offset: u64| -> Vec<u8> {
+        let stbl_payload = build_stbl_payload(4 /* HEVC */, 15000, abs_offset);
+        let mut stbl_builder = BoxBuilder::new();
+        stbl_builder.add_box(b"stbl", &stbl_payload);
+        let mut moov = BoxBuilder::new();
+        moov.add_box(b"moov", &stbl_builder.buf);
+        moov.buf
+    };
+
+    let mdat_header_offset = build_moov(0).len() + (8 + prvw_payload.len()) + 8;
+
+    let mut outer_builder = BoxBuilder::new();
+    outer_builder.buf.extend_from_slice(&build_moov(u64::try_from(mdat_header_offset).unwrap()));
+
+    // 2. PRVW box containing valid JPEG
     outer_builder.add_box(b"PRVW", &prvw_payload);
 
     // 3. MDAT box containing HEVC non-JPEG payload
@@ -406,6 +414,7 @@ fn test_preview_selection_hevc_mdat_selected_as_preview() {
     // format).
     assert_eq!(preview_data.preview.width, 3840);
     assert_eq!(preview_data.preview.height, 2160);
+    assert_eq!(preview_data.preview.offset, u32::try_from(mdat_header_offset).unwrap());
     assert_eq!(preview_data.preview.format, ImageFormat::HevcCompressed);
 }
 
@@ -931,7 +940,7 @@ fn create_valid_jpeg_payload() -> Vec<u8> {
 fn build_stbl_tree(
     content_type: u16,
     sample_size: u32,
-    chunk_offset: u32,
+    chunk_offset: u64,
     craw_tag: &[u8; 4],
 ) -> Vec<u8> {
     let mut craw_payload = vec![0u8; 92];
@@ -952,9 +961,9 @@ fn build_stbl_tree(
     let mut stsz_builder = BoxBuilder::new();
     stsz_builder.add_box(b"stsz", &stsz_payload);
 
-    let mut co64_payload = vec![0u8; 12];
+    let mut co64_payload = vec![0u8; 16];
     co64_payload[4..8].copy_from_slice(&1u32.to_be_bytes()); // count = 1
-    co64_payload[8..12].copy_from_slice(&chunk_offset.to_be_bytes());
+    co64_payload[8..16].copy_from_slice(&chunk_offset.to_be_bytes());
     let mut co64_builder = BoxBuilder::new();
     co64_builder.add_box(b"co64", &co64_payload);
 
@@ -1224,7 +1233,7 @@ fn test_stsz_and_co64_entry_count_validation() {
     stsz_box.add_box(b"stsz", &stsz_zero);
 
     let mut co64_box = BoxBuilder::new();
-    let mut co64_p = vec![0u8; 12];
+    let mut co64_p = vec![0u8; 16];
     co64_p[4..8].copy_from_slice(&1u32.to_be_bytes());
     co64_box.add_box(b"co64", &co64_p);
 
@@ -1465,7 +1474,9 @@ fn test_craw_size_and_stsd_containment_boundaries() {
         (b"CTMD", 101, prvw),
         (b"CTMD", 0x10000, prvw),
     ] {
-        let mut moov = build_stbl_tree(3, jpeg.len() as u32, 0, tag);
+        let moov_len = build_stbl_tree(3, jpeg.len() as u32, 0, tag).len();
+        let mdat_payload_offset = u64::try_from(24 + moov_len + (8 + prvw_payload.len()) + 8).unwrap();
+        let mut moov = build_stbl_tree(3, jpeg.len() as u32, mdat_payload_offset, tag);
         let tag_pos = moov.windows(4).position(|w| w == tag).unwrap();
         moov[tag_pos - 4..tag_pos].copy_from_slice(&entry_len.to_be_bytes());
 
@@ -1549,8 +1560,9 @@ fn test_high_offset_mdat_and_32bit_output_bounds() {
         let mut stsz_payload = vec![0u8; 16];
         stsz_payload[8..12].copy_from_slice(&1u32.to_be_bytes());
         stbl_children.add_box(b"stsz", &stsz_payload);
-        let mut co64_payload = vec![0u8; 12];
+        let mut co64_payload = vec![0u8; 16];
         co64_payload[4..8].copy_from_slice(&1u32.to_be_bytes());
+        co64_payload[8..16].copy_from_slice(&(far_offset + 200).to_be_bytes());
         stbl_children.add_box(b"co64", &co64_payload);
 
         let mut tail = BoxBuilder::new();
@@ -1566,14 +1578,14 @@ fn test_high_offset_mdat_and_32bit_output_bounds() {
         assert_eq!((data.preview.width, data.preview.height), (1920, 1080));
     }
 
-    // 2. mdat past 4 GiB with non-zero stsz sample is rejected.
+    // 2. co64 past 4 GiB with non-zero stsz sample is rejected.
     {
-        let moov = build_stbl_tree(3, u32::try_from(jpeg.len()).unwrap(), 0, b"CRAW");
+        let far_offset = 0x1_0000_0000u64;
+        let moov = build_stbl_tree(3, u32::try_from(jpeg.len()).unwrap(), far_offset + 8, b"CRAW");
         let mut head = BoxBuilder::new();
         head.add_box(b"ftyp", b"crx \0\0\0\x01crx \0\0\0\0");
         head.buf.extend_from_slice(&moov);
         head.add_box(b"PRVW", &prvw_payload);
-        let far_offset = 0x1_0000_0000u64;
         push_ext_free(&mut head.buf, far_offset);
 
         let mut tail = BoxBuilder::new();
@@ -1585,19 +1597,26 @@ fn test_high_offset_mdat_and_32bit_output_bounds() {
         assert!(extract_cr3_preview_data(&stream).is_err());
     }
 
-    // 3. mdat.header_offset <= u32::MAX with non-zero co64: exact u32::MAX succeeds,
-    // while u32 addition overflow is rejected.
+    // 3. co64 at exact u32::MAX succeeds, while values past u32::MAX are rejected (including when
+    // the low 32 bits match a valid JPEG SOI in PRVW).
     let mdat_header_offset = 0xFFFF_FF00u64;
     let mdat_box_offset = mdat_header_offset - 8;
-    for (chunk_offset, expect_ok) in [(0xFFu32, true), (0x100u32, false)] {
-        let moov = build_stbl_tree(3, u32::try_from(jpeg.len()).unwrap(), chunk_offset, b"CRAW");
+    let prvw_jpeg_offset =
+        u64::try_from(24 + build_stbl_tree(3, u32::try_from(jpeg.len()).unwrap(), 0, b"CRAW").len() + 24)
+            .unwrap();
+    for (abs_offset, expect_ok) in [
+        (u64::from(u32::MAX), true),
+        (u64::from(u32::MAX) + 1, false),
+        ((1u64 << 32) | prvw_jpeg_offset, false),
+    ] {
+        let moov = build_stbl_tree(3, u32::try_from(jpeg.len()).unwrap(), abs_offset, b"CRAW");
         let mut head = BoxBuilder::new();
         head.add_box(b"ftyp", b"crx \0\0\0\x01crx \0\0\0\0");
         head.buf.extend_from_slice(&moov);
         head.add_box(b"PRVW", &prvw_payload);
         push_ext_free(&mut head.buf, mdat_box_offset);
 
-        let mut mdat_payload = vec![0u8; usize::try_from(chunk_offset).unwrap()];
+        let mut mdat_payload = vec![0u8; 0xFF];
         mdat_payload.extend_from_slice(&jpeg);
         let mut tail = BoxBuilder::new();
         tail.add_box(b"mdat", &mdat_payload);
@@ -1608,11 +1627,189 @@ fn test_high_offset_mdat_and_32bit_output_bounds() {
         };
         let res = extract_cr3_preview_data(&stream);
         if expect_ok {
-            let data = res.expect("exact u32::MAX mdat + co64 sum must succeed");
+            let data = res.expect("exact u32::MAX co64 offset must succeed");
             assert_eq!(data.preview.width, 3840);
             assert_eq!(data.preview.offset, u32::MAX);
         } else {
-            assert!(res.is_err(), "overflowing mdat + co64 sum must be rejected");
+            assert!(res.is_err(), "co64 offset past u32::MAX ({abs_offset:#x}) must be rejected");
         }
+    }
+}
+
+#[test]
+fn test_co64_reads_64bit_absolute_offset_in_mdat() {
+    let jpeg = create_valid_jpeg_payload();
+    let prvw_payload = create_prvw_payload(1920, 1080, &jpeg);
+
+    // Build an stbl with a spec-compliant 24-byte co64 box (8-byte header + 4 version/flags +
+    // 4 entry_count + 8-byte big-endian absolute chunk offset).
+    let build_cr3 = |content_type: u16, payload_prefix_len: usize, mdat_bytes: &[u8]| -> (Vec<u8>, u32) {
+        let mut craw_payload = vec![0u8; 92];
+        craw_payload[24..26].copy_from_slice(&3840u16.to_be_bytes());
+        craw_payload[26..28].copy_from_slice(&2160u16.to_be_bytes());
+        craw_payload[78..80].copy_from_slice(&content_type.to_be_bytes());
+        let mut craw_box = BoxBuilder::new();
+        craw_box.add_box(b"CRAW", &craw_payload);
+
+        let mut stsd_payload = vec![0u8; 8];
+        stsd_payload.extend_from_slice(&craw_box.buf);
+        let mut stsd_box = BoxBuilder::new();
+        stsd_box.add_box(b"stsd", &stsd_payload);
+
+        let mut stsz_payload = vec![0u8; 12];
+        stsz_payload[4..8].copy_from_slice(&(mdat_bytes.len() as u32).to_be_bytes());
+        let mut stsz_box = BoxBuilder::new();
+        stsz_box.add_box(b"stsz", &stsz_payload);
+
+        // First compute the absolute file offset where the preview data inside mdat will sit.
+        let co64_box_len = 24usize;
+        let stbl_box_len = 8 + stsd_box.buf.len() + stsz_box.buf.len() + co64_box_len;
+        let moov_box_len = 8 + stbl_box_len;
+        let ftyp_box_len = 8 + 16;
+        let prvw_box_len = 8 + prvw_payload.len();
+        let mdat_header_offset = ftyp_box_len + moov_box_len + prvw_box_len + 8;
+        let abs_preview_offset = u64::try_from(mdat_header_offset + payload_prefix_len).unwrap();
+
+        let mut co64_payload = vec![0u8; 16];
+        co64_payload[4..8].copy_from_slice(&1u32.to_be_bytes());
+        co64_payload[8..16].copy_from_slice(&abs_preview_offset.to_be_bytes());
+        let mut co64_box = BoxBuilder::new();
+        co64_box.add_box(b"co64", &co64_payload);
+        assert_eq!(co64_box.buf.len(), co64_box_len);
+
+        let mut stbl_payload = Vec::new();
+        stbl_payload.extend_from_slice(&stsd_box.buf);
+        stbl_payload.extend_from_slice(&stsz_box.buf);
+        stbl_payload.extend_from_slice(&co64_box.buf);
+        let mut stbl_box = BoxBuilder::new();
+        stbl_box.add_box(b"stbl", &stbl_payload);
+
+        let mut moov_box = BoxBuilder::new();
+        moov_box.add_box(b"moov", &stbl_box.buf);
+
+        let mut out = BoxBuilder::new();
+        out.add_box(b"ftyp", b"crx \0\0\0\x01crx \0\0\0\0");
+        out.buf.extend_from_slice(&moov_box.buf);
+        out.add_box(b"PRVW", &prvw_payload);
+
+        let mut mdat_payload = vec![0u8; payload_prefix_len];
+        mdat_payload.extend_from_slice(mdat_bytes);
+        out.add_box(b"mdat", &mdat_payload);
+
+        (out.buf, u32::try_from(abs_preview_offset).unwrap())
+    };
+
+    // JPEG preview placed 32 bytes after mdat's payload start.
+    let (jpeg_cr3, expected_jpeg_offset) = build_cr3(3 /* JPEG */, 32, &jpeg);
+    let jpeg_data = extract_cr3_preview_data(&ByteSliceStream::new(&jpeg_cr3))
+        .expect("JPEG preview with non-zero mdat-interior co64 offset must succeed");
+    assert_eq!(jpeg_data.preview.format, ImageFormat::JpegCompressed);
+    assert_eq!(jpeg_data.preview.width, 3840);
+    assert_eq!(jpeg_data.preview.height, 2160);
+    assert_eq!(jpeg_data.preview.offset, expected_jpeg_offset);
+
+    // HEVC preview placed 48 bytes after mdat's payload start.
+    let hevc_bytes = [0x00, 0x00, 0x00, 0x01, 0x40, 0x01];
+    let (hevc_cr3, expected_hevc_offset) = build_cr3(4 /* HEVC */, 48, &hevc_bytes);
+    let hevc_data = extract_cr3_preview_data(&ByteSliceStream::new(&hevc_cr3))
+        .expect("HEVC preview with non-zero mdat-interior co64 offset must succeed");
+    assert_eq!(hevc_data.preview.format, ImageFormat::HevcCompressed);
+    assert_eq!(hevc_data.preview.width, 3840);
+    assert_eq!(hevc_data.preview.height, 2160);
+    assert_eq!(hevc_data.preview.offset, expected_hevc_offset);
+}
+
+#[test]
+fn test_co64_truncated_box_and_extended_header() {
+    let jpeg = create_valid_jpeg_payload();
+    let prvw_payload = create_prvw_payload(1920, 1080, &jpeg);
+
+    let mut craw_payload = vec![0u8; 92];
+    craw_payload[24..26].copy_from_slice(&3840u16.to_be_bytes());
+    craw_payload[26..28].copy_from_slice(&2160u16.to_be_bytes());
+    craw_payload[78..80].copy_from_slice(&3u16.to_be_bytes());
+    let mut craw_box = BoxBuilder::new();
+    craw_box.add_box(b"CRAW", &craw_payload);
+
+    let mut stsd_payload = vec![0u8; 8];
+    stsd_payload.extend_from_slice(&craw_box.buf);
+    let mut stsd_box = BoxBuilder::new();
+    stsd_box.add_box(b"stsd", &stsd_payload);
+
+    let mut stsz_payload = vec![0u8; 12];
+    stsz_payload[4..8].copy_from_slice(&(jpeg.len() as u32).to_be_bytes());
+    let mut stsz_box = BoxBuilder::new();
+    stsz_box.add_box(b"stsz", &stsz_payload);
+
+    // 1. Truncated co64 box (20 bytes total, 12-byte payload < 16 bytes) must fail even when
+    // followed by enough bytes in the stream.
+    {
+        let mut co64_short = vec![0u8; 12];
+        co64_short[4..8].copy_from_slice(&1u32.to_be_bytes());
+        let mut co64_box = BoxBuilder::new();
+        co64_box.add_box(b"co64", &co64_short);
+
+        let mut stbl_payload = Vec::new();
+        stbl_payload.extend_from_slice(&stsd_box.buf);
+        stbl_payload.extend_from_slice(&stsz_box.buf);
+        stbl_payload.extend_from_slice(&co64_box.buf);
+        let mut stbl_box = BoxBuilder::new();
+        stbl_box.add_box(b"stbl", &stbl_payload);
+        let mut moov_box = BoxBuilder::new();
+        moov_box.add_box(b"moov", &stbl_box.buf);
+
+        let mut out = BoxBuilder::new();
+        out.add_box(b"ftyp", b"crx \0\0\0\x01crx \0\0\0\0");
+        out.buf.extend_from_slice(&moov_box.buf);
+        out.add_box(b"PRVW", &prvw_payload);
+        out.add_box(b"mdat", &jpeg);
+
+        assert!(
+            matches!(
+                extract_cr3_preview_data(&ByteSliceStream::new(&out.buf)),
+                Err(PiexError::CorruptData(_))
+            ),
+            "truncated 20-byte co64 box must be rejected"
+        );
+    }
+
+    // 2. Extended 64-bit header co64 box (32 bytes total: 16-byte header + 16-byte payload)
+    // succeeds and locates the JPEG 16 bytes inside mdat.
+    {
+        let co64_ext_len = 32usize;
+        let stbl_box_len = 8 + stsd_box.buf.len() + stsz_box.buf.len() + co64_ext_len;
+        let moov_box_len = 8 + stbl_box_len;
+        let mdat_header_offset = 24 + moov_box_len + (8 + prvw_payload.len()) + 8;
+        let abs_offset = u64::try_from(mdat_header_offset + 16).unwrap();
+
+        let mut co64_ext = Vec::with_capacity(co64_ext_len);
+        co64_ext.extend_from_slice(&1u32.to_be_bytes());
+        co64_ext.extend_from_slice(b"co64");
+        co64_ext.extend_from_slice(&(co64_ext_len as u64).to_be_bytes());
+        co64_ext.extend_from_slice(&0u32.to_be_bytes()); // version/flags
+        co64_ext.extend_from_slice(&1u32.to_be_bytes()); // entry_count = 1
+        co64_ext.extend_from_slice(&abs_offset.to_be_bytes());
+
+        let mut stbl_payload = Vec::new();
+        stbl_payload.extend_from_slice(&stsd_box.buf);
+        stbl_payload.extend_from_slice(&stsz_box.buf);
+        stbl_payload.extend_from_slice(&co64_ext);
+        let mut stbl_box = BoxBuilder::new();
+        stbl_box.add_box(b"stbl", &stbl_payload);
+        let mut moov_box = BoxBuilder::new();
+        moov_box.add_box(b"moov", &stbl_box.buf);
+
+        let mut out = BoxBuilder::new();
+        out.add_box(b"ftyp", b"crx \0\0\0\x01crx \0\0\0\0");
+        out.buf.extend_from_slice(&moov_box.buf);
+        out.add_box(b"PRVW", &prvw_payload);
+        let mut mdat_payload = vec![0u8; 16];
+        mdat_payload.extend_from_slice(&jpeg);
+        out.add_box(b"mdat", &mdat_payload);
+
+        let data = extract_cr3_preview_data(&ByteSliceStream::new(&out.buf))
+            .expect("extended-header co64 box must succeed");
+        assert_eq!(data.preview.width, 3840);
+        assert_eq!(data.preview.offset, u32::try_from(abs_offset).unwrap());
     }
 }
