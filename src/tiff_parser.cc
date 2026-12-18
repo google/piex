@@ -115,7 +115,8 @@ void FillGpsPreviewImageData(const TiffDirectory& gps_directory,
   }
 }
 
-void GetImageSize(const TiffDirectory& tiff_directory, StreamInterface* stream,
+void GetImageSize(const std::uint32_t offset_base,
+                  const TiffDirectory& tiff_directory, StreamInterface* stream,
                   Image* image) {
   switch (image->format) {
     case Image::kUncompressedRgb: {
@@ -123,21 +124,32 @@ void GetImageSize(const TiffDirectory& tiff_directory, StreamInterface* stream,
       break;
     }
     case Image::kJpegCompressed: {
-      GetJpegDimensions(image->offset, stream, &image->width, &image->height);
+      if (image->offset <=
+          std::numeric_limits<std::uint32_t>::max() - offset_base) {
+        GetJpegDimensions(image->offset + offset_base, stream, &image->width,
+                          &image->height);
+      }
       break;
     }
-    default: { return; }
+    default: {
+      return;
+    }
   }
 }
 
-bool FillPreviewImageData(const TiffDirectory& tiff_directory,
+bool GetImageDataWithOffset(const std::uint32_t tiff_offset,
+                            const TiffDirectory& tiff_directory,
+                            StreamInterface* stream, Image* image);
+
+bool FillPreviewImageData(const std::uint32_t tiff_offset,
+                          const TiffDirectory& tiff_directory,
                           StreamInterface* stream,
                           PreviewImageData* preview_image_data) {
   bool success = true;
   // Get preview or thumbnail. The code assumes that only thumbnails can be
   // uncompressed. Preview images are always JPEG compressed.
   Image image;
-  if (GetImageData(tiff_directory, stream, &image)) {
+  if (GetImageDataWithOffset(tiff_offset, tiff_directory, stream, &image)) {
     if (IsThumbnail(image)) {
       preview_image_data->thumbnail = image;
     } else if (image.format == Image::kJpegCompressed) {
@@ -298,6 +310,74 @@ bool ParseSubIfds(const std::uint32_t tiff_offset, const TagSet& desired_tags,
   return true;
 }
 
+bool GetImageDataWithOffset(const std::uint32_t tiff_offset,
+                            const TiffDirectory& tiff_directory,
+                            StreamInterface* stream, Image* image) {
+  std::uint32_t length = 0;
+  std::uint32_t offset = 0;
+  std::uint32_t offset_base = tiff_offset;
+
+  if (tiff_directory.Has(kTiffTagJpegOffset) &&
+      tiff_directory.Has(kTiffTagJpegByteCount)) {
+    if (!tiff_directory.Get(kTiffTagJpegOffset, &offset) ||
+        !tiff_directory.Get(kTiffTagJpegByteCount, &length)) {
+      return false;
+    }
+    image->format = Image::kJpegCompressed;
+  } else if (tiff_directory.Has(kTiffTagStripOffsets) &&
+             tiff_directory.Has(kTiffTagStripByteCounts)) {
+    std::vector<std::uint32_t> strip_offsets;
+    std::vector<std::uint32_t> strip_byte_counts;
+    if (!tiff_directory.Get(kTiffTagStripOffsets, &strip_offsets) ||
+        !tiff_directory.Get(kTiffTagStripByteCounts, &strip_byte_counts)) {
+      return false;
+    }
+
+    std::uint32_t compression = 0;
+    if (!OffsetsAreConsecutive(strip_offsets, strip_byte_counts) ||
+        !tiff_directory.Get(kTiffTagCompression, &compression)) {
+      return false;
+    }
+
+    std::uint32_t photometric_interpretation = 0;
+    if (tiff_directory.Get(kTiffTagPhotometric, &photometric_interpretation) &&
+        photometric_interpretation != 2 /* RGB */ &&
+        photometric_interpretation != 6 /* YCbCr */) {
+      return false;
+    }
+
+    switch (compression) {
+      case 1: /*uncompressed*/
+        image->format = Image::kUncompressedRgb;
+        break;
+      case 6: /* JPEG(old) */
+      case 7: /* JPEG */
+        image->format = Image::kJpegCompressed;
+        break;
+      default:
+        return false;
+    }
+    length = static_cast<std::uint32_t>(std::accumulate(
+        strip_byte_counts.begin(), strip_byte_counts.end(), 0U));
+    offset = strip_offsets[0];
+  } else if (tiff_directory.Has(kPanaTagJpegImage)) {
+    if (!tiff_directory.GetOffsetAndLength(
+            kPanaTagJpegImage, TIFF_TYPE_UNDEFINED, &offset, &length)) {
+      return false;
+    }
+    // ParseDirectory already added tiff_offset to the stored entry offset.
+    offset_base = 0;
+    image->format = Image::kJpegCompressed;
+  } else {
+    return false;
+  }
+
+  image->length = length;
+  image->offset = offset;
+  GetImageSize(offset_base, tiff_directory, stream, image);
+  return true;
+}
+
 }  // namespace
 
 bool Get16u(StreamInterface* stream, const std::uint32_t offset,
@@ -377,66 +457,7 @@ bool GetEndianness(const std::uint32_t tiff_offset, StreamInterface* stream,
 
 bool GetImageData(const TiffDirectory& tiff_directory, StreamInterface* stream,
                   Image* image) {
-  std::uint32_t length = 0;
-  std::uint32_t offset = 0;
-
-  if (tiff_directory.Has(kTiffTagJpegOffset) &&
-      tiff_directory.Has(kTiffTagJpegByteCount)) {
-    if (!tiff_directory.Get(kTiffTagJpegOffset, &offset) ||
-        !tiff_directory.Get(kTiffTagJpegByteCount, &length)) {
-      return false;
-    }
-    image->format = Image::kJpegCompressed;
-  } else if (tiff_directory.Has(kTiffTagStripOffsets) &&
-             tiff_directory.Has(kTiffTagStripByteCounts)) {
-    std::vector<std::uint32_t> strip_offsets;
-    std::vector<std::uint32_t> strip_byte_counts;
-    if (!tiff_directory.Get(kTiffTagStripOffsets, &strip_offsets) ||
-        !tiff_directory.Get(kTiffTagStripByteCounts, &strip_byte_counts)) {
-      return false;
-    }
-
-    std::uint32_t compression = 0;
-    if (!OffsetsAreConsecutive(strip_offsets, strip_byte_counts) ||
-        !tiff_directory.Get(kTiffTagCompression, &compression)) {
-      return false;
-    }
-
-    std::uint32_t photometric_interpretation = 0;
-    if (tiff_directory.Get(kTiffTagPhotometric, &photometric_interpretation) &&
-        photometric_interpretation != 2 /* RGB */ &&
-        photometric_interpretation != 6 /* YCbCr */) {
-      return false;
-    }
-
-    switch (compression) {
-      case 1: /*uncompressed*/
-        image->format = Image::kUncompressedRgb;
-        break;
-      case 6: /* JPEG(old) */
-      case 7: /* JPEG */
-        image->format = Image::kJpegCompressed;
-        break;
-      default:
-        return false;
-    }
-    length = static_cast<std::uint32_t>(std::accumulate(
-        strip_byte_counts.begin(), strip_byte_counts.end(), 0U));
-    offset = strip_offsets[0];
-  } else if (tiff_directory.Has(kPanaTagJpegImage)) {
-    if (!tiff_directory.GetOffsetAndLength(
-            kPanaTagJpegImage, TIFF_TYPE_UNDEFINED, &offset, &length)) {
-      return false;
-    }
-    image->format = Image::kJpegCompressed;
-  } else {
-    return false;
-  }
-
-  image->length = length;
-  image->offset = offset;
-  GetImageSize(tiff_directory, stream, image);
-  return true;
+  return GetImageDataWithOffset(0, tiff_directory, stream, image);
 }
 
 bool GetJpegDimensions(const std::uint32_t jpeg_offset, StreamInterface* stream,
@@ -659,11 +680,12 @@ bool TiffParser::GetPreviewImageData(const TiffContent& tiff_content,
                                      PreviewImageData* preview_image_data) {
   bool success = true;
   for (const auto& tiff_directory : tiff_content.tiff_directory) {
-    success = FillPreviewImageData(tiff_directory, stream_, preview_image_data);
+    success = FillPreviewImageData(tiff_offset_, tiff_directory, stream_,
+                                   preview_image_data);
     if (success && tiff_directory.Has(kTiffTagExifIfd) &&
         tiff_content.exif_directory) {
-      success = FillPreviewImageData(*tiff_content.exif_directory, stream_,
-                                     preview_image_data);
+      success = FillPreviewImageData(tiff_offset_, *tiff_content.exif_directory,
+                                     stream_, preview_image_data);
     }
     if (success && tiff_directory.Has(kExifTagGps) &&
         tiff_content.gps_directory) {
@@ -671,8 +693,8 @@ bool TiffParser::GetPreviewImageData(const TiffContent& tiff_content,
     }
     for (const auto& sub_directory : tiff_directory.GetSubDirectories()) {
       if (success) {
-        success =
-            FillPreviewImageData(sub_directory, stream_, preview_image_data);
+        success = FillPreviewImageData(tiff_offset_, sub_directory, stream_,
+                                       preview_image_data);
       }
     }
   }

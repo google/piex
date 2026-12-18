@@ -589,6 +589,7 @@ Error RafGetPreviewData(StreamInterface* stream,
 
   // Merge the Exif data with the RAW data to form the preview_image_data.
   preview_image_data->thumbnail.offset += 160;  // Skip the cfa header.
+  preview_image_data->preview = Image();
   preview_image_data->preview.offset = preview_offset;
   preview_image_data->preview.length = preview_length;
   return kOk;
