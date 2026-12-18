@@ -922,3 +922,145 @@ fn test_parse_sub_ifds_accepts_only_long_and_ifd() {
         }
     }
 }
+
+fn write_minimal_jpeg(buf: &mut Vec<u8>, offset: usize, width: u16, height: u16) {
+    if buf.len() < offset + 12 {
+        buf.resize(offset + 12, 0);
+    }
+    buf[offset..offset + 2].copy_from_slice(&[0xFF, 0xD8]); // SOI
+    buf[offset + 2..offset + 4].copy_from_slice(&[0xFF, 0xC0]); // SOF0
+    buf[offset + 4..offset + 6].copy_from_slice(&11u16.to_be_bytes());
+    buf[offset + 6] = 8;
+    buf[offset + 7..offset + 9].copy_from_slice(&height.to_be_bytes());
+    buf[offset + 9..offset + 11].copy_from_slice(&width.to_be_bytes());
+    buf[offset + 11] = 3;
+}
+
+#[test]
+fn test_get_preview_image_data_uses_tiff_offset_for_jpeg_dimensions() {
+    const TIFF_OFFSET: u32 = 100;
+    const REL_JPEG_OFFSET: u32 = 64;
+    const JPEG_LENGTH: u32 = 12;
+
+    for (is_preview, expected_w, expected_h) in [(false, 160u16, 120u16), (true, 640, 480)] {
+        let mut writer = TiffWriter::new(Endian::Little);
+        writer.write_header(8);
+        writer.buf.extend_from_slice(&writer.pack_u16(2));
+        writer.write_entry_inline(
+            TIFF_TAG_JPEG_OFFSET as u16,
+            TiffType::Long,
+            1,
+            &REL_JPEG_OFFSET.to_le_bytes(),
+        );
+        writer.write_entry_inline(
+            TIFF_TAG_JPEG_BYTE_COUNT as u16,
+            TiffType::Long,
+            1,
+            &JPEG_LENGTH.to_le_bytes(),
+        );
+        writer.buf.extend_from_slice(&writer.pack_u32(0));
+
+        let mut buf = vec![0u8; TIFF_OFFSET as usize];
+        buf.extend_from_slice(&writer.buf);
+        // Decoy JPEG at the unshifted relative offset.
+        write_minimal_jpeg(&mut buf, REL_JPEG_OFFSET as usize, 320, 240);
+        write_minimal_jpeg(
+            &mut buf,
+            (TIFF_OFFSET + REL_JPEG_OFFSET) as usize,
+            expected_w,
+            expected_h,
+        );
+
+        let stream = ByteSliceStream::new(&buf);
+        let parser = TiffParser::with_offset(&stream, TIFF_OFFSET).unwrap();
+        let content = parser.parse(&[TIFF_TAG_JPEG_OFFSET, TIFF_TAG_JPEG_BYTE_COUNT], 1).unwrap();
+        let mut preview_data = PreviewImageData::default();
+        parser.get_preview_image_data(&content, &mut preview_data).unwrap();
+
+        if is_preview {
+            assert_eq!(preview_data.preview.offset, REL_JPEG_OFFSET);
+            assert_eq!(preview_data.preview.length, JPEG_LENGTH);
+            assert_eq!(preview_data.preview.width, expected_w);
+            assert_eq!(preview_data.preview.height, expected_h);
+            assert_eq!(preview_data.thumbnail.length, 0);
+        } else {
+            assert_eq!(preview_data.thumbnail.offset, REL_JPEG_OFFSET);
+            assert_eq!(preview_data.thumbnail.length, JPEG_LENGTH);
+            assert_eq!(preview_data.thumbnail.width, expected_w);
+            assert_eq!(preview_data.thumbnail.height, expected_h);
+            assert_eq!(preview_data.preview.length, 0);
+        }
+    }
+}
+
+#[test]
+fn test_get_preview_image_data_tiff_offset_overflow_skips_dimensions() {
+    const TIFF_OFFSET: u32 = 100;
+    const WRAPPING_REL_OFFSET: u32 = u32::MAX - TIFF_OFFSET + 17; // wraps to 16
+
+    let mut writer = TiffWriter::new(Endian::Little);
+    writer.write_header(8);
+    writer.buf.extend_from_slice(&writer.pack_u16(2));
+    writer.write_entry_inline(
+        TIFF_TAG_JPEG_OFFSET as u16,
+        TiffType::Long,
+        1,
+        &WRAPPING_REL_OFFSET.to_le_bytes(),
+    );
+    writer.write_entry_inline(
+        TIFF_TAG_JPEG_BYTE_COUNT as u16,
+        TiffType::Long,
+        1,
+        &12u32.to_le_bytes(),
+    );
+    writer.buf.extend_from_slice(&writer.pack_u32(0));
+
+    let mut buf = vec![0u8; TIFF_OFFSET as usize];
+    buf.extend_from_slice(&writer.buf);
+    write_minimal_jpeg(&mut buf, 16, 640, 480);
+
+    let stream = ByteSliceStream::new(&buf);
+    let parser = TiffParser::with_offset(&stream, TIFF_OFFSET).unwrap();
+    let content = parser.parse(&[TIFF_TAG_JPEG_OFFSET, TIFF_TAG_JPEG_BYTE_COUNT], 1).unwrap();
+    let mut preview_data = PreviewImageData::default();
+    parser.get_preview_image_data(&content, &mut preview_data).unwrap();
+
+    assert_eq!(preview_data.thumbnail.offset, WRAPPING_REL_OFFSET);
+    assert_eq!(preview_data.thumbnail.length, 12);
+    assert_eq!(preview_data.thumbnail.width, 0);
+    assert_eq!(preview_data.thumbnail.height, 0);
+    assert_eq!(preview_data.preview.length, 0);
+}
+
+#[test]
+fn test_get_preview_image_data_panasonic_tag_does_not_double_add_tiff_offset() {
+    const TIFF_OFFSET: u32 = 64;
+    const REL_JPEG_OFFSET: u32 = 40;
+    const JPEG_LENGTH: u32 = 12;
+
+    let mut writer = TiffWriter::new(Endian::Little);
+    writer.write_header(8);
+    writer.buf.extend_from_slice(&writer.pack_u16(1));
+    writer.write_entry_offset(
+        PANASONIC_TAG_JPEG_IMAGE as u16,
+        TiffType::Undefined,
+        JPEG_LENGTH,
+        REL_JPEG_OFFSET,
+    );
+    writer.buf.extend_from_slice(&writer.pack_u32(0));
+
+    let mut buf = vec![0u8; TIFF_OFFSET as usize];
+    buf.extend_from_slice(&writer.buf);
+    write_minimal_jpeg(&mut buf, (TIFF_OFFSET + REL_JPEG_OFFSET) as usize, 640, 480);
+
+    let stream = ByteSliceStream::new(&buf);
+    let parser = TiffParser::with_offset(&stream, TIFF_OFFSET).unwrap();
+    let content = parser.parse(&[PANASONIC_TAG_JPEG_IMAGE], 1).unwrap();
+    let mut preview_data = PreviewImageData::default();
+    parser.get_preview_image_data(&content, &mut preview_data).unwrap();
+
+    assert_eq!(preview_data.preview.offset, TIFF_OFFSET + REL_JPEG_OFFSET);
+    assert_eq!(preview_data.preview.length, JPEG_LENGTH);
+    assert_eq!(preview_data.preview.width, 640);
+    assert_eq!(preview_data.preview.height, 480);
+}

@@ -857,6 +857,7 @@ pub fn extract_raf<S: StreamInterface + ?Sized>(
     }
 
     preview_data.thumbnail.offset = preview_data.thumbnail.offset.saturating_add(160);
+    preview_data.preview = Image::default();
     preview_data.preview.offset = preview_offset;
     preview_data.preview.length = preview_length;
 

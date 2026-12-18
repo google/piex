@@ -251,11 +251,13 @@ impl<'a, S: StreamInterface + ?Sized> TiffParser<'a, S> {
     pub fn get_image_data(&self, dir: &TiffDirectory) -> Result<Image, TiffError> {
         let length: u32;
         let offset: u32;
+        let offset_base: u32;
         let format;
 
         if dir.has(TIFF_TAG_JPEG_OFFSET) && dir.has(TIFF_TAG_JPEG_BYTE_COUNT) {
             offset = dir.get_u32(TIFF_TAG_JPEG_OFFSET)?;
             length = dir.get_u32(TIFF_TAG_JPEG_BYTE_COUNT)?;
+            offset_base = self.tiff_offset;
             format = ImageFormat::JpegCompressed;
         } else if dir.has(TIFF_TAG_STRIP_OFFSETS) && dir.has(TIFF_TAG_STRIP_BYTE_COUNTS) {
             let strip_offsets = dir.get_u32_vec(TIFF_TAG_STRIP_OFFSETS)?;
@@ -285,18 +287,21 @@ impl<'a, S: StreamInterface + ?Sized> TiffParser<'a, S> {
                     offset: *strip_offsets.first().unwrap_or(&0),
                 })?;
             offset = *strip_offsets.first().unwrap_or(&0);
+            offset_base = self.tiff_offset;
         } else if dir.has(PANASONIC_TAG_JPEG_IMAGE) {
             let (off, len) =
                 dir.get_offset_and_length(PANASONIC_TAG_JPEG_IMAGE, TiffType::Undefined)?;
             offset = off;
             length = len;
+            // `parse_directory` already added `self.tiff_offset` to the entry offset.
+            offset_base = 0;
             format = ImageFormat::JpegCompressed;
         } else {
             return Err(TiffError::TagNotFound { tag: TIFF_TAG_JPEG_OFFSET });
         }
 
         let mut image = Image::new(0, 0, length, offset, format);
-        self.fill_image_size(dir, &mut image)?;
+        self.fill_image_size(offset_base, dir, &mut image)?;
         Ok(image)
     }
 
@@ -585,7 +590,12 @@ impl<'a, S: StreamInterface + ?Sized> TiffParser<'a, S> {
         Ok(())
     }
 
-    fn fill_image_size(&self, dir: &TiffDirectory, image: &mut Image) -> Result<(), TiffError> {
+    fn fill_image_size(
+        &self,
+        offset_base: u32,
+        dir: &TiffDirectory,
+        image: &mut Image,
+    ) -> Result<(), TiffError> {
         match image.format {
             ImageFormat::UncompressedRgb => {
                 if let Ok((w, h)) = self.get_full_dimension16(dir) {
@@ -594,9 +604,11 @@ impl<'a, S: StreamInterface + ?Sized> TiffParser<'a, S> {
                 }
             }
             ImageFormat::JpegCompressed => {
-                if let Ok((w, h)) = self.get_jpeg_dimensions(image.offset) {
-                    image.width = w;
-                    image.height = h;
+                if let Some(jpeg_offset) = image.offset.checked_add(offset_base) {
+                    if let Ok((w, h)) = self.get_jpeg_dimensions(jpeg_offset) {
+                        image.width = w;
+                        image.height = h;
+                    }
                 }
             }
             _ => {}

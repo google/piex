@@ -738,3 +738,179 @@ fn test_regression_crash_02_dng_orientation_fallback() {
     // Verified against C++ reference behavior: invalid byte order rejected with CorruptData
     assert!(matches!(res, Err(PiexError::CorruptData(_))));
 }
+
+fn build_raf_with_embedded_exif_jpeg(width: u16, height: u16) -> Vec<u8> {
+    const PREVIEW_OFFSET: u32 = 148;
+    const EXIF_OFFSET: usize = (PREVIEW_OFFSET + 12) as usize; // 160
+    const PREVIEW_LENGTH: u32 = 1000;
+    const CFA_OFFSET: u32 = 100;
+    const REL_JPEG_OFFSET: u32 = 200;
+    const JPEG_LENGTH: u32 = 12;
+
+    let mut buf = vec![0u8; 2000];
+    buf[..8].copy_from_slice(b"FUJIFILM");
+    buf[84..88].copy_from_slice(&PREVIEW_OFFSET.to_be_bytes());
+    buf[88..92].copy_from_slice(&PREVIEW_LENGTH.to_be_bytes());
+    buf[92..96].copy_from_slice(&CFA_OFFSET.to_be_bytes());
+
+    buf[100..104].copy_from_slice(&1u32.to_be_bytes());
+    buf[104..106].copy_from_slice(&0x0111u16.to_be_bytes());
+    buf[106..108].copy_from_slice(&4u16.to_be_bytes());
+    buf[108..110].copy_from_slice(&3000u16.to_be_bytes());
+    buf[110..112].copy_from_slice(&4000u16.to_be_bytes());
+
+    let mut exif = TestTiffBuilder::new(Endian::Little);
+    exif.write_header(8);
+    exif.buf.extend_from_slice(&exif.pack_u16(2));
+    exif.write_entry_inline(
+        TIFF_TAG_JPEG_OFFSET as u16,
+        TiffType::Long,
+        1,
+        &REL_JPEG_OFFSET.to_le_bytes(),
+    );
+    exif.write_entry_inline(
+        TIFF_TAG_JPEG_BYTE_COUNT as u16,
+        TiffType::Long,
+        1,
+        &JPEG_LENGTH.to_le_bytes(),
+    );
+    exif.buf.extend_from_slice(&exif.pack_u32(0));
+    exif.write_jpeg_header(REL_JPEG_OFFSET as usize, width, height);
+
+    buf[EXIF_OFFSET..EXIF_OFFSET + exif.buf.len()].copy_from_slice(&exif.buf);
+    buf
+}
+
+fn build_rw2_with_embedded_exif_jpeg(width: u16, height: u16) -> Vec<u8> {
+    const PREVIEW_OFFSET: u32 = 200;
+    const EXIF_OFFSET: usize = (PREVIEW_OFFSET + 12) as usize; // 212
+    const APP1_LENGTH: u16 = 600;
+    const PREVIEW_LENGTH: u32 = 1000;
+    const REL_JPEG_OFFSET: u32 = 300;
+    const JPEG_LENGTH: u32 = 12;
+
+    let mut builder = TestTiffBuilder::new(Endian::Little);
+    builder.buf.extend_from_slice(b"II\x55\x00");
+    builder.buf.extend_from_slice(&8u32.to_le_bytes());
+    builder.buf.extend_from_slice(&builder.pack_u16(6));
+    builder.write_entry_inline(
+        PANASONIC_TAG_TOP_BORDER as u16,
+        TiffType::Long,
+        1,
+        &0u32.to_le_bytes(),
+    );
+    builder.write_entry_inline(
+        PANASONIC_TAG_LEFT_BORDER as u16,
+        TiffType::Long,
+        1,
+        &0u32.to_le_bytes(),
+    );
+    builder.write_entry_inline(
+        PANASONIC_TAG_BOTTOM_BORDER as u16,
+        TiffType::Long,
+        1,
+        &3000u32.to_le_bytes(),
+    );
+    builder.write_entry_inline(
+        PANASONIC_TAG_RIGHT_BORDER as u16,
+        TiffType::Long,
+        1,
+        &4000u32.to_le_bytes(),
+    );
+    builder.write_entry_inline(PANASONIC_TAG_ISO as u16, TiffType::Short, 1, &200u16.to_le_bytes());
+    builder.write_entry_offset(
+        PANASONIC_TAG_JPEG_IMAGE as u16,
+        TiffType::Undefined,
+        PREVIEW_LENGTH,
+        PREVIEW_OFFSET,
+    );
+    builder.buf.extend_from_slice(&builder.pack_u32(0));
+    builder.buf.resize(2000, 0);
+
+    // Outer preview JPEG at offset 200: SOI + APP1 (EXIF at 212) + SOF0 (1920x1080).
+    let p = PREVIEW_OFFSET as usize;
+    builder.buf[p..p + 2].copy_from_slice(&[0xFF, 0xD8]);
+    builder.buf[p + 2..p + 4].copy_from_slice(&[0xFF, 0xE1]);
+    builder.buf[p + 4..p + 6].copy_from_slice(&APP1_LENGTH.to_be_bytes());
+    builder.buf[p + 6..p + 12].copy_from_slice(b"Exif\0\0");
+
+    let mut exif = TestTiffBuilder::new(Endian::Little);
+    exif.write_header(8);
+    exif.buf.extend_from_slice(&exif.pack_u16(2));
+    exif.write_entry_inline(
+        TIFF_TAG_JPEG_OFFSET as u16,
+        TiffType::Long,
+        1,
+        &REL_JPEG_OFFSET.to_le_bytes(),
+    );
+    exif.write_entry_inline(
+        TIFF_TAG_JPEG_BYTE_COUNT as u16,
+        TiffType::Long,
+        1,
+        &JPEG_LENGTH.to_le_bytes(),
+    );
+    exif.buf.extend_from_slice(&exif.pack_u32(0));
+    exif.write_jpeg_header(REL_JPEG_OFFSET as usize, width, height);
+    builder.buf[EXIF_OFFSET..EXIF_OFFSET + exif.buf.len()].copy_from_slice(&exif.buf);
+
+    let sof = p + 4 + APP1_LENGTH as usize;
+    builder.buf[sof..sof + 2].copy_from_slice(&[0xFF, 0xC0]);
+    builder.buf[sof + 2..sof + 4].copy_from_slice(&11u16.to_be_bytes());
+    builder.buf[sof + 4] = 8;
+    builder.buf[sof + 5..sof + 7].copy_from_slice(&1080u16.to_be_bytes());
+    builder.buf[sof + 7..sof + 9].copy_from_slice(&1920u16.to_be_bytes());
+    builder.buf[sof + 9] = 3;
+    builder.buf
+}
+
+#[test]
+fn test_extract_raf_embedded_exif_jpeg_512px_threshold() {
+    let thumb_buf = build_raf_with_embedded_exif_jpeg(512, 384);
+    let mut thumb_data = PreviewImageData::default();
+    extract_raf(&ByteSliceStream::new(&thumb_buf), &mut thumb_data).unwrap();
+    assert_eq!(thumb_data.thumbnail.offset, 360);
+    assert_eq!(thumb_data.thumbnail.length, 12);
+    assert_eq!(thumb_data.thumbnail.width, 512);
+    assert_eq!(thumb_data.thumbnail.height, 384);
+    assert_eq!(thumb_data.preview.offset, 148);
+    assert_eq!(thumb_data.preview.length, 1000);
+    assert_eq!(thumb_data.preview.width, 0);
+    assert_eq!(thumb_data.preview.height, 0);
+
+    let large_buf = build_raf_with_embedded_exif_jpeg(640, 480);
+    let mut large_data = PreviewImageData::default();
+    extract_raf(&ByteSliceStream::new(&large_buf), &mut large_data).unwrap();
+    assert_eq!(large_data.thumbnail.length, 0);
+    assert_eq!(large_data.thumbnail.width, 0);
+    assert_eq!(large_data.thumbnail.height, 0);
+    assert_eq!(large_data.preview.offset, 148);
+    assert_eq!(large_data.preview.length, 1000);
+    assert_eq!(large_data.preview.width, 0);
+    assert_eq!(large_data.preview.height, 0);
+}
+
+#[test]
+fn test_extract_rw2_embedded_exif_jpeg_512px_threshold() {
+    let thumb_buf = build_rw2_with_embedded_exif_jpeg(512, 384);
+    let mut thumb_data = PreviewImageData::default();
+    extract_rw2(&ByteSliceStream::new(&thumb_buf), &mut thumb_data).unwrap();
+    assert_eq!(thumb_data.thumbnail.offset, 512);
+    assert_eq!(thumb_data.thumbnail.length, 12);
+    assert_eq!(thumb_data.thumbnail.width, 512);
+    assert_eq!(thumb_data.thumbnail.height, 384);
+    assert_eq!(thumb_data.preview.offset, 200);
+    assert_eq!(thumb_data.preview.length, 1000);
+    assert_eq!(thumb_data.preview.width, 1920);
+    assert_eq!(thumb_data.preview.height, 1080);
+
+    let large_buf = build_rw2_with_embedded_exif_jpeg(640, 480);
+    let mut large_data = PreviewImageData::default();
+    extract_rw2(&ByteSliceStream::new(&large_buf), &mut large_data).unwrap();
+    assert_eq!(large_data.thumbnail.length, 0);
+    assert_eq!(large_data.thumbnail.width, 0);
+    assert_eq!(large_data.thumbnail.height, 0);
+    assert_eq!(large_data.preview.offset, 200);
+    assert_eq!(large_data.preview.length, 1000);
+    assert_eq!(large_data.preview.width, 1920);
+    assert_eq!(large_data.preview.height, 1080);
+}
