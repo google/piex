@@ -1,2 +1,20 @@
 The Preview Image Extractor (PIEX) is designed to find and extract the largest
 JPEG compressed preview image contained in a RAW file.
+
+DEPRECATION NOTICE (C++ IMPLEMENTATION)
+---------------------------------------
+The C++ implementation of PIEX (src/ and piex.gyp) is deprecated in favor of the
+Rust implementation in rust/. This repository is not being archived and remains
+active for the Rust implementation.
+
+- Maintenance and security: The C++ implementation is no longer actively
+  maintained. New features and bug fixes are not planned, and vulnerabilities in
+  the C++ implementation might not be patched. Security issues in the Rust
+  implementation continue to be handled via https://g.co/vulnz.
+- Removal: The C++ implementation may be removed after a 90-day notice period
+  (no earlier than 2027-03-18); no removal date is committed yet. Shared
+  interface headers and helper types currently used by the rust/ bridge
+  (rust/include/ and rust/bridge/) will remain or be moved as needed if the C++
+  implementation is removed.
+- Migration: Please migrate to the Rust implementation in rust/, which provides
+  a Rust library along with C and C++ bridge entry points.
