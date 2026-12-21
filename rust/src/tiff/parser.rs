@@ -405,6 +405,12 @@ impl<'a, S: StreamInterface + ?Sized> TiffParser<'a, S> {
             } else {
                 success = false;
             }
+        } else if dir.has(PANASONIC_TAG_ISO) {
+            if let Ok(iso) = dir.get_u32(PANASONIC_TAG_ISO) {
+                preview_data.iso = iso;
+            } else {
+                success = false;
+            }
         }
 
         if dir.has(EXIF_TAG_EXPOSURE_TIME) {
@@ -687,17 +693,7 @@ impl<'a, S: StreamInterface + ?Sized> TiffParser<'a, S> {
             }
         }
 
-        success = self.extract_exif_metadata(dir, preview_data) && success;
-
-        if dir.has(PANASONIC_TAG_ISO) && preview_data.iso == 0 {
-            if let Ok(iso) = dir.get_u32(PANASONIC_TAG_ISO) {
-                preview_data.iso = iso;
-            } else {
-                success = false;
-            }
-        }
-
-        success
+        self.extract_exif_metadata(dir, preview_data) && success
     }
 
     /// Extracts full image dimensions (width, height) in pixels from `dir`.

@@ -607,6 +607,39 @@ fn test_panasonic_iso_tag_fallback() {
     assert_eq!(preview_data.iso, 400);
 }
 
+#[test]
+fn test_panasonic_iso_precedence_is_per_directory() {
+    let header = b"II\x2A\x00\x08\x00\x00\x00";
+    let stream = ByteSliceStream::new(header);
+    let parser = TiffParser::new(&stream).expect("valid TIFF header");
+
+    // Same directory has ExifISO=0 and PanaISO=1600 -> ExifISO takes precedence.
+    let mut same_dir = TiffDirectory::new(Endian::Little);
+    same_dir.add_entry(EXIF_TAG_ISO_SPEED, TiffType::Short, 1, 0, 0u16.to_le_bytes().to_vec());
+    same_dir.add_entry(PANASONIC_TAG_ISO, TiffType::Short, 1, 0, 1600u16.to_le_bytes().to_vec());
+    let mut content = TiffContent::new();
+    content.tiff_directories.push(same_dir);
+
+    let mut preview_data = PreviewImageData::default();
+    parser.get_preview_image_data(&content, &mut preview_data).expect("same-dir parse");
+    assert_eq!(preview_data.iso, 0);
+
+    // IFD0 has ExifISO=400 and ExifIFD has PanaISO=800 -> ExifIFD overwrites.
+    let mut ifd0 = TiffDirectory::new(Endian::Little);
+    ifd0.add_entry(EXIF_TAG_ISO_SPEED, TiffType::Short, 1, 0, 400u16.to_le_bytes().to_vec());
+    ifd0.add_entry(EXIF_TAG_EXIF_IFD, TiffType::Long, 1, 0, 0u32.to_le_bytes().to_vec());
+    let mut exif_ifd = TiffDirectory::new(Endian::Little);
+    exif_ifd.add_entry(PANASONIC_TAG_ISO, TiffType::Short, 1, 0, 800u16.to_le_bytes().to_vec());
+
+    let mut split_content = TiffContent::new();
+    split_content.tiff_directories.push(ifd0);
+    split_content.exif_directory = Some(exif_ifd);
+
+    let mut split_preview = PreviewImageData::default();
+    parser.get_preview_image_data(&split_content, &mut split_preview).expect("split-dir parse");
+    assert_eq!(split_preview.iso, 800);
+}
+
 // ============================================================================
 // 6. get_image_data & Strip Offsets
 // ============================================================================
