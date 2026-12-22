@@ -914,3 +914,69 @@ fn test_extract_rw2_embedded_exif_jpeg_512px_threshold() {
     assert_eq!(large_data.preview.width, 1920);
     assert_eq!(large_data.preview.height, 1080);
 }
+
+struct UnsupportedStream;
+
+impl StreamInterface for UnsupportedStream {
+    fn get_data(&self, _offset: usize, _data: &mut [u8]) -> Result<(), PiexError> {
+        Err(PiexError::UnsupportedFormat)
+    }
+
+    fn len(&self) -> usize {
+        10_000
+    }
+}
+
+struct UnsupportedAtOffsetStream {
+    data: Vec<u8>,
+    unsupported_offset: usize,
+}
+
+impl StreamInterface for UnsupportedAtOffsetStream {
+    fn get_data(&self, offset: usize, data: &mut [u8]) -> Result<(), PiexError> {
+        if offset == self.unsupported_offset {
+            return Err(PiexError::UnsupportedFormat);
+        }
+        ByteSliceStream::new(&self.data).get_data(offset, data)
+    }
+
+    fn len(&self) -> usize {
+        self.data.len()
+    }
+}
+
+#[test]
+fn test_get_preview_image_data_into_propagates_header_unsupported() {
+    let mut preview_data = PreviewImageData::default();
+    let res = get_preview_image_data_into(&UnsupportedStream, &mut preview_data);
+    assert_eq!(res, Err(PiexError::UnsupportedFormat));
+}
+
+#[test]
+fn test_get_preview_image_data_into_normalizes_raf_extractor_unsupported() {
+    let mut raf_header = vec![0u8; 10_000];
+    raf_header[..8].copy_from_slice(b"FUJIFILM");
+    let stream = UnsupportedAtOffsetStream { data: raf_header, unsupported_offset: 84 };
+    let mut preview_data = PreviewImageData::default();
+    let res = get_preview_image_data_into(&stream, &mut preview_data);
+    assert!(
+        matches!(res, Err(PiexError::GenericFail(_))),
+        "expected GenericFail when RAF extractor stream read returns UnsupportedFormat, got {res:?}"
+    );
+}
+
+#[test]
+fn test_get_preview_image_data_into_normalizes_cr3_extractor_unsupported() {
+    let mut cr3_header = vec![0u8; 10_000];
+    cr3_header[3] = 16;
+    cr3_header[4..12].copy_from_slice(b"ftypcrx ");
+    cr3_header[19] = 32;
+    cr3_header[20..24].copy_from_slice(b"uuid");
+    let stream = UnsupportedAtOffsetStream { data: cr3_header, unsupported_offset: 24 };
+    let mut preview_data = PreviewImageData::default();
+    let res = get_preview_image_data_into(&stream, &mut preview_data);
+    assert!(
+        matches!(res, Err(PiexError::GenericFail(_))),
+        "expected GenericFail when CR3 extractor stream read returns UnsupportedFormat, got {res:?}"
+    );
+}
