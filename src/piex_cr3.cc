@@ -139,14 +139,11 @@ bool Get64u(StreamInterface* stream, size_t offset, std::uint64_t* value) {
   }
 }
 
-// Jpeg box offsets based on the box tag. The expected layout is as follows:
-//        Byte Offset Type     Meaning
-//                  0 [long]   size of box
-//                  4 [char[]] box tag
-//       offset.width [short]  width of jpeg
-//      offset.height [short]  height of jpeg
-//   offset.jpeg_size [long]   number of bytes in jpeg
-//   offset.jpeg_data [byte[]] start of jpeg data
+// Jpeg box payload offsets from box.header_offset() based on the box tag:
+//      header + offset.width [short]  width of jpeg
+//     header + offset.height [short]  height of jpeg
+//  header + offset.jpeg_size [long]   number of bytes in jpeg
+//  header + offset.jpeg_data [byte[]] start of jpeg data
 struct JpegBoxOffset {
   size_t width = 0;
   size_t height = 0;
@@ -156,30 +153,57 @@ struct JpegBoxOffset {
 
 // Processes box w/ JPEG data. Box must be PRVW and THMB boxes.
 bool ProcessJpegBox(StreamInterface* stream, const Box& box, Image* image) {
-  static constexpr JpegBoxOffset kPrvwJpegOffsets{14, 16, 20, 24};
-  static constexpr JpegBoxOffset kThmbJpegOffsets{12, 14, 16, 24};
+  static constexpr JpegBoxOffset kPrvwJpegOffsets{6, 8, 12, 16};
+  static constexpr JpegBoxOffset kThmbJpegOffsets{4, 6, 8, 16};
+  static_assert(
+      kPrvwJpegOffsets.width + sizeof(uint16_t) <= kPrvwJpegOffsets.jpeg_data &&
+          kPrvwJpegOffsets.height + sizeof(uint16_t) <=
+              kPrvwJpegOffsets.jpeg_data &&
+          kPrvwJpegOffsets.jpeg_size + sizeof(uint32_t) <=
+              kPrvwJpegOffsets.jpeg_data,
+      "PRVW payload fields must fit before jpeg_data");
+  static_assert(
+      kThmbJpegOffsets.width + sizeof(uint16_t) <= kThmbJpegOffsets.jpeg_data &&
+          kThmbJpegOffsets.height + sizeof(uint16_t) <=
+              kThmbJpegOffsets.jpeg_data &&
+          kThmbJpegOffsets.jpeg_size + sizeof(uint32_t) <=
+              kThmbJpegOffsets.jpeg_data,
+      "THMB payload fields must fit before jpeg_data");
   if (box.tag() != kPrvwTag && box.tag() != kThmbTag) {
     return false;
   }
   const JpegBoxOffset& offsets =
       box.tag() == kPrvwTag ? kPrvwJpegOffsets : kThmbJpegOffsets;
+  // The box payload must be large enough to contain all the fields read below
+  // and reach the JPEG payload start, otherwise bytes beyond the end of the box
+  // would be misinterpreted.
+  if (box.next_box_offset() < box.header_offset()) {
+    return false;
+  }
+  const size_t payload_size = box.next_box_offset() - box.header_offset();
+  if (payload_size < offsets.jpeg_data) {
+    return false;
+  }
   uint16_t width, height;
   uint32_t jpeg_size;
-  if (box.offset() >
+  if (box.header_offset() >
           std::numeric_limits<std::uint32_t>::max() - offsets.jpeg_data ||
-      !Get16u(stream, box.offset() + offsets.width, &width)) {
+      !Get16u(stream, box.header_offset() + offsets.width, &width)) {
     return false;
   }
-  if (!Get16u(stream, box.offset() + offsets.height, &height)) {
+  if (!Get16u(stream, box.header_offset() + offsets.height, &height)) {
     return false;
   }
-  if (!Get32u(stream, box.offset() + offsets.jpeg_size, &jpeg_size)) {
+  if (!Get32u(stream, box.header_offset() + offsets.jpeg_size, &jpeg_size)) {
+    return false;
+  }
+  if (box.tag() == kPrvwTag && jpeg_size > payload_size - offsets.jpeg_data) {
     return false;
   }
   image->format = Image::kJpegCompressed;
   image->width = width;
   image->height = height;
-  image->offset = box.offset() + offsets.jpeg_data;
+  image->offset = box.header_offset() + offsets.jpeg_data;
   image->length = jpeg_size;
   return true;
 }
@@ -324,18 +348,28 @@ bool ProcessCrawBox(StreamInterface* stream, const Box& craw_box,
   return true;
 }
 
-// stsz box offset:
-//        Byte Offset Type     Meaning
-//                  0 [long]   size of box
-//                  4 [char[]] box tag
-//                  8 [long]   version/flags
-//                 12 [long]   sample size
-//                 16 [long]   number of entries in sample table
-//                 20 [long[]] sample table if samples size is 0
+// stsz box offsets (ISO/IEC 14496-12):
+//        Byte Offset Type       Meaning
+//                  0 [uint32]   size of box (or 1 for 64-bit extended size)
+//                  4 [char[4]]  box tag ("stsz")
+//        header +  0 [uint32]   version/flags
+//        header +  4 [uint32]   sample size
+//        header +  8 [uint32]   number of entries in sample table
+//        header + 12 [uint32[]] sample table if sample size is 0
 bool ProcessStszBox(StreamInterface* stream, const Box& stsz_box,
                     uint32_t* image_size) {
+  constexpr size_t kSampleSizeOffset = 4;
+  constexpr size_t kSampleCountOffset = 8;
+  constexpr size_t kSampleEntry0Offset = 12;
+  if (stsz_box.next_box_offset() < stsz_box.header_offset()) {
+    return false;
+  }
+  const size_t payload_size =
+      stsz_box.next_box_offset() - stsz_box.header_offset();
   uint32_t sample_size;
-  if (!Get32u(stream, stsz_box.offset() + 12, &sample_size)) {
+  if (payload_size < kSampleSizeOffset + sizeof(sample_size) ||
+      !Get32u(stream, stsz_box.header_offset() + kSampleSizeOffset,
+              &sample_size)) {
     return false;
   }
   if (sample_size > 0) {
@@ -345,25 +379,36 @@ bool ProcessStszBox(StreamInterface* stream, const Box& stsz_box,
   // sample_size of 0 implies the data is in the sample table. We expect only
   // one entry. This is true of Canon EOS RP Cr3 files.
   uint32_t count;
-  if (!Get32u(stream, stsz_box.offset() + 16, &count)) {
+  if (payload_size < kSampleCountOffset + sizeof(count) ||
+      !Get32u(stream, stsz_box.header_offset() + kSampleCountOffset, &count)) {
     return false;
   }
   if (count != 1) {
     // Expect at most one entry in the table.
     return false;
   }
-  return Get32u(stream, stsz_box.offset() + 20, image_size);
+  if (payload_size < kSampleEntry0Offset + sizeof(*image_size)) {
+    return false;
+  }
+  return Get32u(stream, stsz_box.header_offset() + kSampleEntry0Offset,
+                image_size);
 }
 
-// co64 box offsets:
-//        Byte Offset Type     Meaning
-//                  0 [long]   size of box
-//                  4 [char[]] box tag
-//                  8 [long]   version
-//                 12 [long]   count (expect to be value 1)
-//                 16 [long]   offset of image data in mdat
+// co64 box offsets (ISO/IEC 14496-12):
+//        Byte Offset Type       Meaning
+//                  0 [uint32]   size of box (or 1 for 64-bit extended size)
+//                  4 [char[4]]  box tag ("co64")
+//        header +  0 [uint32]   version/flags
+//        header +  4 [uint32]   count (expected to be value 1)
+//        header +  8 [uint64]   64-bit absolute chunk offset in file
 bool ProcessCo64(StreamInterface* stream, const Box& co64_box,
-                 uint32_t* image_offset) {
+                 uint64_t* image_offset) {
+  constexpr size_t kMinCo64PayloadSize = 16;
+  if (co64_box.next_box_offset() < co64_box.header_offset() ||
+      co64_box.next_box_offset() - co64_box.header_offset() <
+          kMinCo64PayloadSize) {
+    return false;
+  }
   uint32_t count = 0;
   if (!Get32u(stream, co64_box.header_offset() + 4, &count)) {
     return false;
@@ -371,7 +416,7 @@ bool ProcessCo64(StreamInterface* stream, const Box& co64_box,
   if (count != 1) {
     return false;
   }
-  return Get32u(stream, co64_box.header_offset() + 8, image_offset);
+  return Get64u(stream, co64_box.header_offset() + 8, image_offset);
 }
 
 // Process the stbl box. Expected box layout:
@@ -381,7 +426,7 @@ bool ProcessCo64(StreamInterface* stream, const Box& co64_box,
 //   (0 or more skipped boxes)
 //   stsz (embedded image byte size)
 //   (0 or more skipped boxes)
-//   co64 (offset of embedded image, relative to mdat box)
+//   co64 (64-bit absolute offset of embedded image in file)
 bool ProcessStblBox(StreamInterface* stream, const Box& stbl_box,
                     ProcessData* data) {
   Box stsd_box =
@@ -435,8 +480,12 @@ bool ProcessStblBox(StreamInterface* stream, const Box& stbl_box,
     return false;
   }
 
-  uint32_t image_offset = 0;
+  uint64_t image_offset = 0;
   if (!ProcessCo64(stream, co64_box, &image_offset)) {
+    return false;
+  }
+  if (image_size > 0 &&
+      image_offset > std::numeric_limits<std::uint32_t>::max()) {
     return false;
   }
 
@@ -446,9 +495,8 @@ bool ProcessStblBox(StreamInterface* stream, const Box& stbl_box,
   data->mdat_image.width = image_width;
   data->mdat_image.height = image_height;
   data->mdat_image.length = image_size;
-  // This offset is relative to the position of the mdat box. The value will
-  // be updated once mdat's offset is found.
-  data->mdat_image.offset = image_offset;
+  data->mdat_image.offset =
+      image_size > 0 ? static_cast<std::uint32_t>(image_offset) : 0;
   return true;
 }
 
@@ -518,16 +566,7 @@ size_t ProcessBox(StreamInterface* stream, const Box& box, ProcessData* data) {
 
   // Potentially process the data contained in the box.
   bool success;
-  if (box.tag() == kMdatTag) {
-    // mdat_image.offset is relative to mdat's header, update it to be absolute
-    // offset to the image data.
-    success = data->mdat_image.length == 0 ||
-              box.header_offset() <= std::numeric_limits<std::uint32_t>::max() -
-                                         data->mdat_image.offset;
-    if (success && data->mdat_image.length > 0) {
-      data->mdat_image.offset += box.header_offset();
-    }
-  } else if (box.tag() == kStblTag) {
+  if (box.tag() == kStblTag) {
     success = ProcessStblBox(stream, box, data);
   } else if (box.tag() == kPrvwTag) {
     // Preview jpeg. 1620x1080 for EOS R.
