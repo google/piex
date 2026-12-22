@@ -20,7 +20,9 @@
 #include <cstring>
 #include <limits>
 #include <numeric>
+#include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "src/piex_types.h"
@@ -755,21 +757,37 @@ bool TiffParser::ParseIfd(const std::uint32_t ifd_offset,
                           const TagSet& desired_tags,
                           const std::uint16_t max_number_ifds,
                           IfdVector* tiff_directory) {
-  std::uint32_t next_ifd_offset;
-  TiffDirectory tiff_ifd(static_cast<Endian>(endian_));
-  if (!ParseDirectory(tiff_offset_, ifd_offset, endian_, desired_tags, stream_,
-                      &tiff_ifd, &next_ifd_offset) ||
-      !ParseSubIfds(tiff_offset_, desired_tags, max_number_ifds, endian_,
-                    stream_, &tiff_ifd)) {
-    return false;
+  if (tiff_directory->size() >= max_number_ifds) {
+    return true;
   }
 
-  tiff_directory->push_back(tiff_ifd);
-  if (next_ifd_offset != 0 && tiff_directory->size() < max_number_ifds) {
-    return ParseIfd(tiff_offset_ + next_ifd_offset, desired_tags,
-                    max_number_ifds, tiff_directory);
+  std::uint32_t current_ifd_offset = ifd_offset;
+  std::set<std::uint32_t> visited_offsets;
+  while (true) {
+    std::uint32_t next_ifd_offset = 0;
+    TiffDirectory tiff_ifd(static_cast<Endian>(endian_));
+    if (!ParseDirectory(tiff_offset_, current_ifd_offset, endian_, desired_tags,
+                        stream_, &tiff_ifd, &next_ifd_offset) ||
+        !ParseSubIfds(tiff_offset_, desired_tags, max_number_ifds, endian_,
+                      stream_, &tiff_ifd)) {
+      return false;
+    }
+
+    tiff_directory->push_back(std::move(tiff_ifd));
+    if (next_ifd_offset == 0 || tiff_directory->size() >= max_number_ifds) {
+      return true;
+    }
+    if (next_ifd_offset >
+        std::numeric_limits<std::uint32_t>::max() - tiff_offset_) {
+      return false;
+    }
+    const std::uint32_t next_offset = tiff_offset_ + next_ifd_offset;
+    visited_offsets.insert(current_ifd_offset);
+    if (visited_offsets.count(next_offset) != 0) {
+      return true;
+    }
+    current_ifd_offset = next_offset;
   }
-  return true;
 }
 
 bool TiffParser::ParseGpsData(const TiffDirectory* tiff_ifd,
