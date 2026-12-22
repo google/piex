@@ -7,7 +7,7 @@
 //! and EXIF/TIFF metadata for standard TIFF-based formats (ARW, CR2, NEF, PEF, SRW)
 //! and complex formats (DNG, CR3, ORF, RAF, RW2).
 
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{ErrorKind, Read, Seek, SeekFrom};
 
 use crate::format_recognizer::{
     get_number_of_bytes_for_is_raw_lite, recognize_raw_image_type_lite,
@@ -40,6 +40,28 @@ pub fn bytes_required_for_is_raw() -> usize {
     get_number_of_bytes_for_is_raw_lite()
 }
 
+/// Reads up to `dst.len()` bytes from `stream`, looping across short reads and
+/// retrying `ErrorKind::Interrupted` until `dst` is full or EOF is reached.
+fn read_header_prefix<R: Read>(stream: &mut R, dst: &mut [u8]) -> std::io::Result<usize> {
+    let mut total = 0;
+    while total < dst.len() {
+        let buf = &mut dst[total..];
+        match stream.read(buf) {
+            Ok(0) => break,
+            Ok(n) if n <= buf.len() => total += n,
+            Ok(_) => {
+                return Err(std::io::Error::new(
+                    ErrorKind::InvalidData,
+                    "reader returned more bytes than buffer length",
+                ));
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(total)
+}
+
 /// Returns `true` if `stream` contains a recognized RAW file format header.
 ///
 /// The `stream` position will be restored to its initial offset after inspecting the header.
@@ -52,15 +74,13 @@ pub fn is_raw<R: Read + Seek>(stream: &mut R) -> bool {
         Err(_) => return false,
     };
 
-    let read_bytes = match stream.read(&mut header[..to_read]) {
-        Ok(n) => n,
-        Err(_) => return false,
-    };
+    let read_result = read_header_prefix(stream, &mut header[..to_read]);
     let _ = stream.seek(SeekFrom::Start(current_pos));
 
-    if read_bytes == 0 {
-        return false;
-    }
+    let read_bytes = match read_result {
+        Ok(n) if n > 0 => n,
+        _ => return false,
+    };
 
     recognize_raw_image_type_lite(&header[..read_bytes]) != RawImageType::NonRaw
 }
