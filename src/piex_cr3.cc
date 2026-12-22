@@ -355,15 +355,21 @@ bool ProcessStszBox(StreamInterface* stream, const Box& stsz_box,
   return Get32u(stream, stsz_box.offset() + 20, image_size);
 }
 
-// co64 box offsets:
-//        Byte Offset Type     Meaning
-//                  0 [long]   size of box
-//                  4 [char[]] box tag
-//                  8 [long]   version
-//                 12 [long]   count (expect to be value 1)
-//                 16 [long]   offset of image data in mdat
+// co64 box offsets (ISO/IEC 14496-12):
+//        Byte Offset Type       Meaning
+//                  0 [uint32]   size of box (or 1 for 64-bit extended size)
+//                  4 [char[4]]  box tag ("co64")
+//        header +  0 [uint32]   version/flags
+//        header +  4 [uint32]   count (expected to be value 1)
+//        header +  8 [uint64]   64-bit absolute chunk offset in file
 bool ProcessCo64(StreamInterface* stream, const Box& co64_box,
-                 uint32_t* image_offset) {
+                 uint64_t* image_offset) {
+  constexpr size_t kMinCo64PayloadSize = 16;
+  if (co64_box.next_box_offset() < co64_box.header_offset() ||
+      co64_box.next_box_offset() - co64_box.header_offset() <
+          kMinCo64PayloadSize) {
+    return false;
+  }
   uint32_t count = 0;
   if (!Get32u(stream, co64_box.header_offset() + 4, &count)) {
     return false;
@@ -371,7 +377,7 @@ bool ProcessCo64(StreamInterface* stream, const Box& co64_box,
   if (count != 1) {
     return false;
   }
-  return Get32u(stream, co64_box.header_offset() + 8, image_offset);
+  return Get64u(stream, co64_box.header_offset() + 8, image_offset);
 }
 
 // Process the stbl box. Expected box layout:
@@ -381,7 +387,7 @@ bool ProcessCo64(StreamInterface* stream, const Box& co64_box,
 //   (0 or more skipped boxes)
 //   stsz (embedded image byte size)
 //   (0 or more skipped boxes)
-//   co64 (offset of embedded image, relative to mdat box)
+//   co64 (64-bit absolute offset of embedded image in file)
 bool ProcessStblBox(StreamInterface* stream, const Box& stbl_box,
                     ProcessData* data) {
   Box stsd_box =
@@ -435,8 +441,12 @@ bool ProcessStblBox(StreamInterface* stream, const Box& stbl_box,
     return false;
   }
 
-  uint32_t image_offset = 0;
+  uint64_t image_offset = 0;
   if (!ProcessCo64(stream, co64_box, &image_offset)) {
+    return false;
+  }
+  if (image_size > 0 &&
+      image_offset > std::numeric_limits<std::uint32_t>::max()) {
     return false;
   }
 
@@ -446,9 +456,8 @@ bool ProcessStblBox(StreamInterface* stream, const Box& stbl_box,
   data->mdat_image.width = image_width;
   data->mdat_image.height = image_height;
   data->mdat_image.length = image_size;
-  // This offset is relative to the position of the mdat box. The value will
-  // be updated once mdat's offset is found.
-  data->mdat_image.offset = image_offset;
+  data->mdat_image.offset =
+      image_size > 0 ? static_cast<std::uint32_t>(image_offset) : 0;
   return true;
 }
 
@@ -518,16 +527,7 @@ size_t ProcessBox(StreamInterface* stream, const Box& box, ProcessData* data) {
 
   // Potentially process the data contained in the box.
   bool success;
-  if (box.tag() == kMdatTag) {
-    // mdat_image.offset is relative to mdat's header, update it to be absolute
-    // offset to the image data.
-    success = data->mdat_image.length == 0 ||
-              box.header_offset() <= std::numeric_limits<std::uint32_t>::max() -
-                                         data->mdat_image.offset;
-    if (success && data->mdat_image.length > 0) {
-      data->mdat_image.offset += box.header_offset();
-    }
-  } else if (box.tag() == kStblTag) {
+  if (box.tag() == kStblTag) {
     success = ProcessStblBox(stream, box, data);
   } else if (box.tag() == kPrvwTag) {
     // Preview jpeg. 1620x1080 for EOS R.
