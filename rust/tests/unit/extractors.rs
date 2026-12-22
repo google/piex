@@ -1,7 +1,10 @@
+use std::collections::VecDeque;
+use std::io::{self, Cursor, ErrorKind, Read, Seek, SeekFrom};
+
 use piex::extractor::{
     extract_arw, extract_cr2, extract_cr3, extract_dng, extract_nef, extract_orf, extract_pef,
     extract_raf, extract_rw2, extract_srw, get_dng_information, get_olympus_preview_image,
-    get_orientation, get_preview_image_data_into, raf_get_dimension, raf_get_orientation,
+    get_orientation, get_preview_image_data_into, is_raw, raf_get_dimension, raf_get_orientation,
 };
 use piex::stream::{ByteSliceStream, Endian, StreamInterface};
 use piex::tiff::tags::olympus::{OLYMPUS_TAG_ASPECT_FRAME, OLYMPUS_TAG_RAW_PROCESSING};
@@ -913,4 +916,120 @@ fn test_extract_rw2_embedded_exif_jpeg_512px_threshold() {
     assert_eq!(large_data.preview.length, 1000);
     assert_eq!(large_data.preview.width, 1920);
     assert_eq!(large_data.preview.height, 1080);
+}
+
+enum ReadAction {
+    Chunk(usize),
+    Error(ErrorKind),
+    BogusCount(usize),
+}
+
+struct ScriptedReader {
+    inner: Cursor<Vec<u8>>,
+    actions: VecDeque<ReadAction>,
+    default_chunk: usize,
+}
+
+impl ScriptedReader {
+    fn new(
+        data: Vec<u8>,
+        start_pos: u64,
+        actions: impl IntoIterator<Item = ReadAction>,
+        default_chunk: usize,
+    ) -> Self {
+        let mut inner = Cursor::new(data);
+        inner.set_position(start_pos);
+        Self { inner, actions: actions.into_iter().collect(), default_chunk }
+    }
+}
+
+impl Read for ScriptedReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self.actions.pop_front() {
+            Some(ReadAction::Error(kind)) => Err(io::Error::new(kind, "injected read error")),
+            Some(ReadAction::BogusCount(count)) => Ok(count),
+            Some(ReadAction::Chunk(limit)) => {
+                let capped = limit.min(buf.len());
+                self.inner.read(&mut buf[..capped])
+            }
+            None => {
+                let capped = self.default_chunk.min(buf.len());
+                self.inner.read(&mut buf[..capped])
+            }
+        }
+    }
+}
+
+impl Seek for ScriptedReader {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        self.inner.seek(pos)
+    }
+}
+
+#[test]
+fn test_is_raw_handles_short_reads_on_small_stream() {
+    let mut data = vec![0u8; 4];
+    data.extend_from_slice(b"FUJIFILM");
+    let mut reader = ScriptedReader::new(data, 4, [], 3);
+
+    assert!(is_raw(&mut reader));
+    assert_eq!(reader.stream_position().unwrap(), 4);
+}
+
+#[test]
+fn test_is_raw_handles_short_reads_across_full_header_window() {
+    let mut data = vec![0u8; 10_000];
+    data[0..8].copy_from_slice(b"II\x2a\x00\x08\x00\x00\x00");
+    data[5_000..5_004].copy_from_slice(b"SONY");
+    data[9_500..9_510].copy_from_slice(b"\x00\xb0\x01\x00\x04\x00\x00\x00\x02\x00");
+    let mut reader = ScriptedReader::new(data, 0, [], 4_096);
+
+    assert!(is_raw(&mut reader));
+    assert_eq!(reader.stream_position().unwrap(), 0);
+}
+
+#[test]
+fn test_is_raw_retries_interrupted_reads() {
+    let mut data = vec![0u8; 16];
+    data.extend_from_slice(b"FUJIFILM");
+    let actions = [
+        ReadAction::Error(ErrorKind::Interrupted),
+        ReadAction::Chunk(4),
+        ReadAction::Error(ErrorKind::Interrupted),
+        ReadAction::Chunk(4),
+    ];
+    let mut reader = ScriptedReader::new(data, 16, actions, 4);
+
+    assert!(is_raw(&mut reader));
+    assert_eq!(reader.stream_position().unwrap(), 16);
+}
+
+#[test]
+fn test_is_raw_returns_false_and_restores_position_on_non_interrupted_error() {
+    let mut data = vec![0u8; 8];
+    data.extend_from_slice(b"FUJIFILM");
+    let actions = [ReadAction::Chunk(4), ReadAction::Error(ErrorKind::Other)];
+    let mut reader = ScriptedReader::new(data, 8, actions, 4);
+
+    assert!(!is_raw(&mut reader));
+    assert!(reader.actions.is_empty());
+    assert_eq!(reader.stream_position().unwrap(), 8);
+}
+
+#[test]
+fn test_is_raw_returns_false_on_non_raw_short_reads() {
+    let mut reader = ScriptedReader::new(vec![0u8; 100], 5, [], 7);
+
+    assert!(!is_raw(&mut reader));
+    assert_eq!(reader.stream_position().unwrap(), 5);
+}
+
+#[test]
+fn test_is_raw_returns_false_on_overlong_read_count() {
+    let mut data = vec![0u8; 4];
+    data.extend_from_slice(b"FUJIFILM");
+    let mut reader = ScriptedReader::new(data, 4, [ReadAction::BogusCount(20_000)], 4);
+
+    assert!(!is_raw(&mut reader));
+    assert_eq!(reader.stream_position().unwrap(), 4);
 }
