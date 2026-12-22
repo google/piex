@@ -70,6 +70,41 @@ pub fn supported_extensions() -> &'static [&'static str] {
     &["ARW", "CR2", "CR3", "DNG", "NEF", "NRW", "ORF", "PEF", "RAF", "RW2", "SRW"]
 }
 
+/// Dispatches preview extraction for an already-recognized `raw_type`.
+///
+/// Format extractors other than NEF/NRW only return `kOk` or `kFail` in C++
+/// PIEX (`src/piex.cc`), so any `UnsupportedFormat` error returned by a
+/// subsequent stream read inside those extractors is normalized to a generic
+/// failure rather than propagating as `kUnsupported`.
+pub(crate) fn extract_for_raw_type<S: StreamInterface + ?Sized>(
+    stream: &S,
+    raw_type: RawImageType,
+    preview_data: &mut PreviewImageData,
+) -> Result<(), PiexError> {
+    let normalize = |err: PiexError| match err {
+        PiexError::UnsupportedFormat => {
+            PiexError::GenericFail("Stream returned unsupported status during extraction".into())
+        }
+        other => other,
+    };
+
+    match raw_type {
+        RawImageType::Arw => extract_arw(stream, preview_data).map_err(normalize)?,
+        RawImageType::Cr2 => extract_cr2(stream, preview_data).map_err(normalize)?,
+        RawImageType::Cr3 => extract_cr3(stream, preview_data).map_err(normalize)?,
+        RawImageType::Dng => extract_dng(stream, preview_data).map_err(normalize)?,
+        RawImageType::Nef | RawImageType::Nrw => extract_nef(stream, preview_data)?,
+        RawImageType::Orf => extract_orf(stream, preview_data).map_err(normalize)?,
+        RawImageType::Pef => extract_pef(stream, preview_data).map_err(normalize)?,
+        RawImageType::Raf => extract_raf(stream, preview_data).map_err(normalize)?,
+        RawImageType::Rw2 => extract_rw2(stream, preview_data).map_err(normalize)?,
+        RawImageType::Srw => extract_srw(stream, preview_data).map_err(normalize)?,
+        _ => return Err(PiexError::UnsupportedFormat),
+    }
+
+    Ok(())
+}
+
 /// Extracts the preview image and metadata into `preview_data`.
 ///
 /// Returns `Ok(RawImageType)` on success, or `PiexError` on failure.
@@ -91,19 +126,7 @@ pub fn get_preview_image_data_into<S: StreamInterface + ?Sized>(
     stream.get_data(0, &mut header[..to_read])?;
 
     let raw_type = recognize_raw_image_type_lite(&header[..to_read]);
-    match raw_type {
-        RawImageType::Arw => extract_arw(stream, preview_data)?,
-        RawImageType::Cr2 => extract_cr2(stream, preview_data)?,
-        RawImageType::Cr3 => extract_cr3(stream, preview_data)?,
-        RawImageType::Dng => extract_dng(stream, preview_data)?,
-        RawImageType::Nef | RawImageType::Nrw => extract_nef(stream, preview_data)?,
-        RawImageType::Orf => extract_orf(stream, preview_data)?,
-        RawImageType::Pef => extract_pef(stream, preview_data)?,
-        RawImageType::Raf => extract_raf(stream, preview_data)?,
-        RawImageType::Rw2 => extract_rw2(stream, preview_data)?,
-        RawImageType::Srw => extract_srw(stream, preview_data)?,
-        _ => return Err(PiexError::UnsupportedFormat),
-    }
+    extract_for_raw_type(stream, raw_type, preview_data)?;
 
     Ok(raw_type)
 }

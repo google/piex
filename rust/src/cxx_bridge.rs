@@ -189,14 +189,15 @@ impl StreamInterface for CxxStreamAdapter<'_> {
             ffi::StreamGetData(stream_guard.as_mut(), offset, req_len, data.as_mut_ptr())
         };
 
-        if status == 0 {
-            Ok(())
-        } else {
-            Err(PiexError::StreamReadFailed {
+        // Map C++ `piex::Error` values (`0 = kOk`, `2 = kUnsupported`, other = `kFail`).
+        match status {
+            0 => Ok(()),
+            2 => Err(PiexError::UnsupportedFormat),
+            _ => Err(PiexError::StreamReadFailed {
                 offset,
                 expected: req_len,
                 available: self.length.saturating_sub(offset),
-            })
+            }),
         }
     }
 
@@ -240,16 +241,18 @@ fn rust_get_preview_image_data(
         let req_bytes = extractor::bytes_required_for_is_raw();
         let mut header = vec![0u8; 10_000];
         let to_read = req_bytes.min(header.len());
-        if adapter.get_data(0, &mut header[..to_read]).is_err() {
+        if to_read == 0 {
             return 1;
+        }
+        match adapter.get_data(0, &mut header[..to_read]) {
+            Ok(()) => {}
+            Err(PiexError::UnsupportedFormat) => return 2,
+            Err(_) => return 1,
         }
         let recognized = format_recognizer::recognize_raw_image_type_lite(&header[..to_read]);
         *out_type = recognized as u32;
-        match extractor::get_preview_image_data_into(&adapter, out_data) {
-            Ok(raw_type) => {
-                *out_type = raw_type as u32;
-                0
-            }
+        match extractor::extract_for_raw_type(&adapter, recognized, out_data) {
+            Ok(()) => 0,
             Err(PiexError::UnsupportedFormat) => 2,
             Err(_) => 1,
         }
@@ -315,7 +318,6 @@ fn rust_cr3_get_preview_data(
         let adapter = CxxStreamAdapter::new(stream);
         match cr3::extract_cr3_preview_data_into(&adapter, out_data) {
             Ok(()) => 0,
-            Err(PiexError::UnsupportedFormat) => 2,
             Err(_) => 1,
         }
     }))
