@@ -4,7 +4,9 @@ use piex::extractor::{
     get_orientation, get_preview_image_data_into, raf_get_dimension, raf_get_orientation,
 };
 use piex::stream::{ByteSliceStream, Endian, StreamInterface};
-use piex::tiff::tags::olympus::{OLYMPUS_TAG_ASPECT_FRAME, OLYMPUS_TAG_RAW_PROCESSING};
+use piex::tiff::tags::olympus::{
+    OLYMPUS_TAG_ASPECT_FRAME, OLYMPUS_TAG_CAMERA_SETTINGS, OLYMPUS_TAG_RAW_PROCESSING,
+};
 use piex::tiff::tags::panasonic::*;
 use piex::tiff::tags::pentax::*;
 use piex::tiff::tags::tiff::*;
@@ -725,6 +727,148 @@ fn test_get_olympus_preview_image_aspect_frame_overflow_ignored() {
             "aspect_frame={aspect_frame:?}",
         );
     }
+}
+
+fn build_orf_with_makernote_tag_0037(type_: TiffType, count: u32, value: u32) -> Vec<u8> {
+    let mut builder = TestTiffBuilder::new(Endian::Little);
+    builder.buf.extend_from_slice(b"IIRO");
+    builder.buf.extend_from_slice(&builder.pack_u32(8)); // IFD0 at 8
+
+    // IFD0 at 8 (30 bytes -> 38): Orientation = 6 and ExifIFD at 38.
+    builder.buf.extend_from_slice(&builder.pack_u16(2));
+    builder.write_entry_inline(
+        TIFF_TAG_ORIENTATION as u16,
+        TiffType::Short,
+        1,
+        &builder.pack_u16(6),
+    );
+    builder.write_entry_offset(EXIF_TAG_EXIF_IFD as u16, TiffType::Long, 1, 38);
+    builder.buf.extend_from_slice(&builder.pack_u32(0));
+
+    // ExifIFD at 38 (18 bytes -> 56): MakerNote at 56; length patched below.
+    builder.buf.extend_from_slice(&builder.pack_u16(1));
+    let mn_count_pos = builder.buf.len() + 4;
+    builder.write_entry_offset(EXIF_TAG_MAKERNOTES as u16, TiffType::Undefined, 0, 56);
+    builder.buf.extend_from_slice(&builder.pack_u32(0));
+
+    // MakerNote starts at 56; all offsets inside are relative to 56.
+    let mn_start = builder.buf.len();
+    assert_eq!(mn_start, 56);
+    builder.buf.extend_from_slice(b"OLYMP\0\x02\0\0\0\0\0"); // 12-byte header
+
+    let mn_entry_count: u16 = 4;
+    let cs_ifd_rel: u32 = 12 + 2 + (mn_entry_count as u32) * 12 + 4;
+    let rp_ifd_rel: u32 = cs_ifd_rel + (2 + 2 * 12 + 4);
+    let aspect_rel: u32 = rp_ifd_rel + (2 + 12 + 4);
+    let thumb_rel: u32 = aspect_rel + 16;
+    let extra_rel: u32 = thumb_rel + 8;
+    assert_eq!(extra_rel, 138);
+
+    // MakerNote IFD at 68 (relative 12).
+    builder.buf.extend_from_slice(&builder.pack_u16(mn_entry_count));
+    builder.write_entry_offset(PENTAX_TAG_COLOR_SPACE as u16, type_, count, value);
+    builder.write_entry_offset(0x0100, TiffType::Undefined, 8, thumb_rel);
+    builder.write_entry_offset(OLYMPUS_TAG_CAMERA_SETTINGS as u16, TiffType::Ifd, 1, cs_ifd_rel);
+    builder.write_entry_offset(OLYMPUS_TAG_RAW_PROCESSING as u16, TiffType::Ifd, 1, rp_ifd_rel);
+    builder.buf.extend_from_slice(&builder.pack_u32(0));
+
+    // CameraSettings IFD at 56 + cs_ifd_rel.
+    assert_eq!(builder.buf.len() - mn_start, cs_ifd_rel as usize);
+    builder.buf.extend_from_slice(&builder.pack_u16(2));
+    builder.write_entry_offset(0x0101, TiffType::Long, 1, 200);
+    builder.write_entry_offset(0x0102, TiffType::Long, 1, 500);
+    builder.buf.extend_from_slice(&builder.pack_u32(0));
+
+    // RawProcessing IFD at 56 + rp_ifd_rel.
+    assert_eq!(builder.buf.len() - mn_start, rp_ifd_rel as usize);
+    builder.buf.extend_from_slice(&builder.pack_u16(1));
+    builder.write_entry_offset(OLYMPUS_TAG_ASPECT_FRAME as u16, TiffType::Long, 4, aspect_rel);
+    builder.buf.extend_from_slice(&builder.pack_u32(0));
+
+    // AspectFrame payload [0, 0, 3999, 2999] -> 4000x3000.
+    assert_eq!(builder.buf.len() - mn_start, aspect_rel as usize);
+    for coord in [0u32, 0, 3999, 2999] {
+        builder.buf.extend_from_slice(&builder.pack_u32(coord));
+    }
+
+    // 8-byte thumbnail payload and 8-byte valid extra payload for out-of-line 0x0037.
+    assert_eq!(builder.buf.len() - mn_start, thumb_rel as usize);
+    builder.buf.extend_from_slice(&[0xFF, 0xD8, 0, 0, 0, 0, 0xFF, 0xD9]);
+    assert_eq!(builder.buf.len() - mn_start, extra_rel as usize);
+    builder.buf.extend_from_slice(&[0u8; 8]);
+
+    let mn_len = (builder.buf.len() - mn_start) as u32;
+    let mn_len_bytes = builder.pack_u32(mn_len);
+    builder.buf[mn_count_pos..mn_count_pos + 4].copy_from_slice(&mn_len_bytes);
+    builder.buf
+}
+
+#[test]
+fn test_get_olympus_preview_image_valid_tag_0037_succeeds() {
+    // Inline SHORT (count 1) and in-bounds out-of-line LONG (count 2) tag 0x0037.
+    for (type_, count, value) in [(TiffType::Short, 1, 0), (TiffType::Long, 2, 138)] {
+        let orf_bytes = build_orf_with_makernote_tag_0037(type_, count, value);
+        let mut preview_data = PreviewImageData::default();
+        get_olympus_preview_image(&ByteSliceStream::new(&orf_bytes), &mut preview_data)
+            .unwrap_or_else(|err| {
+                panic!("unexpected error for (type={type_:?}, count={count}, value={value}): {err}")
+            });
+        assert_eq!(
+            (
+                preview_data.thumbnail.offset,
+                preview_data.thumbnail.length,
+                preview_data.preview.offset,
+                preview_data.preview.length,
+                preview_data.full_width,
+                preview_data.full_height,
+            ),
+            (56 + 130, 8, 56 + 200, 500, 4000, 3000),
+            "type={type_:?}, count={count}",
+        );
+    }
+}
+
+#[test]
+fn test_get_olympus_preview_image_oob_tag_0037_fails() {
+    // Tag 0x0037 with byte_count = 8 pointing past EOF must abort MakerNote parsing.
+    let orf_bytes = build_orf_with_makernote_tag_0037(TiffType::Long, 2, 0x1_0000);
+    let stream = ByteSliceStream::new(&orf_bytes);
+
+    let mut direct_data = PreviewImageData::default();
+    let res = get_olympus_preview_image(&stream, &mut direct_data);
+    assert!(matches!(res, Err(PiexError::CorruptData(_))));
+    assert_eq!(direct_data.thumbnail.offset, 0);
+    assert_eq!(direct_data.thumbnail.length, 0);
+    assert_eq!(direct_data.preview.offset, 0);
+    assert_eq!(direct_data.preview.length, 0);
+    assert_eq!(direct_data.full_width, 0);
+    assert_eq!(direct_data.full_height, 0);
+
+    // extract_orf ignores MakerNote errors and leaves EXIF-only fields intact.
+    let mut orf_data = PreviewImageData::default();
+    extract_orf(&stream, &mut orf_data).expect("extract_orf should return Ok");
+    assert_eq!(orf_data.exif_orientation, 6);
+    assert_eq!(orf_data.thumbnail.offset, 0);
+    assert_eq!(orf_data.thumbnail.length, 0);
+    assert_eq!(orf_data.preview.offset, 0);
+    assert_eq!(orf_data.preview.length, 0);
+    assert_eq!(orf_data.full_width, 0);
+    assert_eq!(orf_data.full_height, 0);
+}
+
+#[test]
+fn test_get_olympus_preview_image_overflow_tag_0037_fails() {
+    // Tag 0x0037 with count * type_size > u32::MAX must abort MakerNote parsing.
+    let orf_bytes = build_orf_with_makernote_tag_0037(TiffType::Long, 0x4000_0000, 0);
+    let mut preview_data = PreviewImageData::default();
+    let res = get_olympus_preview_image(&ByteSliceStream::new(&orf_bytes), &mut preview_data);
+    assert!(matches!(res, Err(PiexError::CorruptData(_))));
+    assert_eq!(preview_data.thumbnail.offset, 0);
+    assert_eq!(preview_data.thumbnail.length, 0);
+    assert_eq!(preview_data.preview.offset, 0);
+    assert_eq!(preview_data.preview.length, 0);
+    assert_eq!(preview_data.full_width, 0);
+    assert_eq!(preview_data.full_height, 0);
 }
 
 #[test]
