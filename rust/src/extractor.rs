@@ -655,10 +655,12 @@ pub fn get_olympus_preview_image<S: StreamInterface + ?Sized>(
         .map_err(|e| PiexError::CorruptData(e.to_string()))?;
 
     let mn_parser = TiffParser::with_offset_and_endian(stream, makernote_offset, parser.endian());
-    const MN_DESIRED_TAGS: [u32; 3] = [
+    const MN_DESIRED_TAGS: [u32; 4] = [
         0x0100, // thumbnail tag in Olympus makernote
         OLYMPUS_TAG_CAMERA_SETTINGS,
         OLYMPUS_TAG_RAW_PROCESSING,
+        // Match C++ GetMakernoteIfd, which shares its desired tag set with PEF.
+        PENTAX_TAG_COLOR_SPACE,
     ];
 
     let makernote_ifd = mn_parser
